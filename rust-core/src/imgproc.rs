@@ -7,41 +7,75 @@ use crate::img::{resize_gray, Filter, Gray};
 // Desenfoques (box blur iterado ≈ gaussiano; suficiente y rápido)
 // ────────────────────────────────────────────────────────────────
 
-/// Box blur separable con radio `r` (bordes extendidos), sobre f32.
-fn box_blur_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    if r == 0 {
-        return src.to_vec();
-    }
-    let norm = 1.0 / (2 * r + 1) as f32;
+/// La pasada horizontal de una fila: ventana deslizante, bordes extendidos.
+fn box_row(row: &[f32], r: usize, norm: f32, out: &mut [f32]) {
     let ri = r as i64;
-    let clampi = |v: i64, n: usize| v.clamp(0, n as i64 - 1) as usize;
-    let mut tmp = vec![0.0f32; w * h];
+    let at = |i: i64| row[i.clamp(0, row.len() as i64 - 1) as usize];
+    let mut acc: f32 = 0.0;
+    for i in -ri..=ri {
+        acc += at(i);
+    }
+    for (x, o) in out.iter_mut().enumerate() {
+        *o = acc * norm;
+        let x = x as i64;
+        acc += at(x + ri + 1) - at(x - ri);
+    }
+}
+
+/// Box blur separable con radio `r` (bordes extendidos), sobre f32. `read`
+/// escribe la fila `y` de la imagen y `emit` recibe la ya desenfocada. La
+/// pasada vertical lleva la ventana de todas las columnas a la vez y avanza
+/// por filas, así que sólo hacen falta a mano las filas de la ventana: ni
+/// saltos de una fila entera por muestra ni copias en f32 de la imagen.
+fn box_blur_rows(
+    w: usize,
+    h: usize,
+    r: usize,
+    read: impl Fn(usize, &mut [f32]),
+    mut emit: impl FnMut(usize, &[f32]),
+) {
+    let norm = 1.0 / (2 * r + 1) as f32;
+    let keep = (2 * r + 2).min(h);
+    let mut ring = vec![0.0f32; w * keep]; // la fila y, en el hueco y % keep
+    let mut row = vec![0.0f32; w];
+    let mut acc = vec![0.0f32; w];
+    let mut fill = |ring: &mut [f32], y: usize| {
+        read(y, &mut row);
+        box_row(&row, r, norm, &mut ring[y % keep * w..][..w]);
+    };
+    let slot = |y: i64| y.clamp(0, h as i64 - 1) as usize % keep * w;
+    let ri = r as i64;
+    let mut ready = 0;
+    while ready < h.min(r + 1) {
+        fill(&mut ring, ready);
+        ready += 1;
+    }
+    for i in -ri..=ri {
+        for (a, v) in acc.iter_mut().zip(&ring[slot(i)..]) {
+            *a += v;
+        }
+    }
+    let mut line = vec![0.0f32; w];
     for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        // ventana deslizante con bordes extendidos
-        let mut acc: f32 = 0.0;
-        for i in -ri..=ri {
-            acc += row[clampi(i, w)];
+        for (o, a) in line.iter_mut().zip(&acc) {
+            *o = a * norm;
         }
-        for x in 0..w {
-            tmp[y * w + x] = acc * norm;
-            let xi = x as i64;
-            acc += row[clampi(xi + ri + 1, w)] - row[clampi(xi - ri, w)];
+        emit(y, &line);
+        if ready < h {
+            fill(&mut ring, ready);
+            ready += 1;
         }
-    }
-    let mut out = vec![0.0f32; w * h];
-    for x in 0..w {
-        let col = |y: usize| tmp[y * w + x];
-        let mut acc: f32 = 0.0;
-        for i in -ri..=ri {
-            acc += col(clampi(i, h));
-        }
-        for y in 0..h {
-            out[y * w + x] = acc * norm;
-            let yi = y as i64;
-            acc += col(clampi(yi + ri + 1, h)) - col(clampi(yi - ri, h));
+        let (enter, leave) = (slot(y as i64 + ri + 1), slot(y as i64 - ri));
+        for ((a, e), l) in acc.iter_mut().zip(&ring[enter..]).zip(&ring[leave..]) {
+            *a += e - l;
         }
     }
+}
+
+fn box_blur_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(w * h);
+    let read = |y: usize, row: &mut [f32]| row.copy_from_slice(&src[y * w..(y + 1) * w]);
+    box_blur_rows(w, h, r, read, |_, line| out.extend_from_slice(line));
     out
 }
 
@@ -269,16 +303,17 @@ pub fn threshold_binary(src: &Gray, t: u8) -> Gray {
 pub fn adaptive_threshold_inv(src: &Gray, win: usize, c: f32) -> Gray {
     let (w, h) = (src.w, src.h);
     let r = (win / 2).max(1);
-    let f: Vec<f32> = src.data.iter().map(|&v| v as f32).collect();
-    let mean = box_blur_f32(&f, w, h, r);
-    let mut out = vec![0u8; w * h];
-    for i in 0..w * h {
-        out[i] = if (src.data[i] as f32) < mean[i] - c {
-            255
-        } else {
-            0
-        };
-    }
+    let line = |y: usize| &src.data[y * w..(y + 1) * w];
+    let read = |y: usize, row: &mut [f32]| {
+        for (o, &v) in row.iter_mut().zip(line(y)) {
+            *o = v as f32;
+        }
+    };
+    let mut out = Vec::with_capacity(w * h);
+    box_blur_rows(w, h, r, read, |y, mean| {
+        let dark = |(&v, m): (&u8, &f32)| if (v as f32) < m - c { 255 } else { 0 };
+        out.extend(line(y).iter().zip(mean).map(dark));
+    });
     Gray { w, h, data: out }
 }
 
