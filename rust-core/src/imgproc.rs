@@ -114,9 +114,17 @@ pub fn clahe(src: &Gray, clip_limit: f32, tiles: usize) -> Gray {
         for tx in 0..tiles {
             let x1 = tx * tw;
             let y1 = ty * th;
+            // en una imagen de pocos píxeles los tiles, redondeados hacia
+            // arriba, la cubren antes de llegar al último: los que caen
+            // fuera repiten la LUT de su vecino
+            if x1 >= w || y1 >= h {
+                let near = if x1 >= w { 1 } else { tiles };
+                luts[ty * tiles + tx] = luts[ty * tiles + tx - near];
+                continue;
+            }
             let x2 = ((tx + 1) * tw).min(w);
             let y2 = ((ty + 1) * th).min(h);
-            let n = ((x2 - x1) * (y2 - y1)).max(1);
+            let n = (x2 - x1) * (y2 - y1);
             let mut hist = [0u32; 256];
             for y in y1..y2 {
                 for x in x1..x2 {
