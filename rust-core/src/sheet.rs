@@ -1004,11 +1004,11 @@ fn meta_row_geometry(
 
 /// Fotograma de entrada: RGBA de 8 bits (lo que decodifica el navegador) o
 /// de 16 (un TIFF o un PNG de 16 bits, decodificados por el núcleo).
-pub struct FrameInput {
+pub struct FrameInput<'a> {
     pub w: usize,
     pub h: usize,
     /// None = solo geometría (no se renderiza).
-    pub rgba: Option<FramePixels>,
+    pub rgba: Option<FramePixels<'a>>,
     pub has_alpha: bool,
     /// Nombre del archivo original (para el layout.json).
     pub orig_name: String,
@@ -1361,7 +1361,7 @@ pub fn finish_page(s: &Settings, img: Rgb) -> Rgb {
         out = warp_rgb_fill(&out, &m, ow, oh, page_bg_color(s));
     }
     if s.is_cyanotype() && s.cyan_mirror {
-        out = out.flip_horizontal();
+        out = out.into_mirrored();
     }
     out
 }
@@ -1390,7 +1390,7 @@ pub fn finish_page16(s: &Settings, img: Rgb16) -> Rgb16 {
         out = warp_rgb16_fill(&out, &m, ow, oh, bg);
     }
     if s.is_cyanotype() && s.cyan_mirror {
-        out = out.flip_horizontal();
+        out = out.into_mirrored();
     }
     out
 }
@@ -1560,7 +1560,7 @@ pub fn cyanotype_size_warnings(s: &Settings) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn test_frame(w: usize, h: usize, color: [u8; 3]) -> FrameInput {
+    fn test_frame(w: usize, h: usize, color: [u8; 3]) -> FrameInput<'static> {
         let mut rgba = Vec::with_capacity(w * h * 4);
         for _ in 0..w * h {
             rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
@@ -1568,7 +1568,7 @@ mod tests {
         FrameInput {
             w,
             h,
-            rgba: Some(FramePixels::Rgba8(rgba)),
+            rgba: Some(FramePixels::Rgba8(rgba.into())),
             has_alpha: false,
             orig_name: "f.png".into(),
             orig_file: None,

@@ -277,7 +277,7 @@ fn align_to_canonical(mut img: DynImg, cal: &CalGeometry, mode: &str) -> Result<
             "The rectified calibration page would be {out_w}×{out_h} px, too large to process. Rescan the page at a lower dpi."
         ));
     }
-    let rgb8 = img.to_rgb8();
+    let rgb8 = img.into_rgb8();
     let warp = warp_rgb_fill(&rgb8, &m, out_w, out_h, [255, 255, 255]);
     Ok((warp, s, refined))
 }

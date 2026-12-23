@@ -18,6 +18,7 @@ use crate::scanproc::{
 };
 use crate::sheet::{self, FrameInput, Settings};
 use crate::text;
+use image::EncodableLayout;
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
@@ -55,7 +56,7 @@ struct FrameMeta {
     deep: bool,
 }
 
-fn parse_frames(meta_json: &str, pixels: &[u8]) -> Result<Vec<FrameInput>, JsValue> {
+fn parse_frames<'a>(meta_json: &str, pixels: &'a [u8]) -> Result<Vec<FrameInput<'a>>, JsValue> {
     let metas: Vec<FrameMeta> =
         serde_json::from_str(meta_json).map_err(|e| err(format!("Invalid frame metadata: {e}")))?;
     let mut out = Vec::with_capacity(metas.len());
@@ -76,16 +77,9 @@ fn parse_frames(meta_json: &str, pixels: &[u8]) -> Result<Vec<FrameInput>, JsVal
             }
             let bytes = &pixels[start..end];
             Some(if m.deep {
-                FramePixels::Rgba16(
-                    bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| u16::from_le_bytes(*b))
-                        .collect(),
-                )
+                FramePixels::Rgba16(bytes.as_chunks::<2>().0.into())
             } else {
-                FramePixels::Rgba8(bytes.to_vec())
+                FramePixels::Rgba8(bytes.into())
             })
         } else {
             None
@@ -377,14 +371,13 @@ pub fn decode_image16(bytes: &[u8]) -> Result<JsValue, JsValue> {
         .img
         .into_rgba16();
     let (w, h) = (img.width(), img.height());
-    let mut le = Vec::with_capacity(img.as_raw().len() * 2);
-    for v in img.as_raw() {
-        le.extend_from_slice(&v.to_le_bytes());
-    }
+    // wasm32 es little-endian: los valores ya están en memoria como los
+    // espera JS, sin otra copia entera del fotograma
+    let le = img.as_raw().as_slice().as_bytes();
     let out = Object::new();
     Reflect::set(&out, &"w".into(), &JsValue::from_f64(w as f64)).ok();
     Reflect::set(&out, &"h".into(), &JsValue::from_f64(h as f64)).ok();
-    Reflect::set(&out, &"rgba16".into(), &Uint8Array::from(le.as_slice())).ok();
+    Reflect::set(&out, &"rgba16".into(), &Uint8Array::from(le)).ok();
     Ok(out.into())
 }
 
@@ -736,9 +729,10 @@ pub fn encode_png_rgba(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, JsVal
     if w == 0 || h == 0 || rgba.len() < area * 4 {
         return Err(err("RGBA buffer does not match the given dimensions"));
     }
-    let buf = image::RgbaImage::from_raw(w as u32, h as u32, rgba[..area * 4].to_vec())
-        .ok_or_else(|| err("RGBA buffer does not match the given dimensions"))?;
-    codecs::encode_png(image::DynamicImage::ImageRgba8(buf)).map_err(err)
+    let buf =
+        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w as u32, h as u32, &rgba[..area * 4])
+            .ok_or_else(|| err("RGBA buffer does not match the given dimensions"))?;
+    codecs::encode_png(&buf).map_err(err)
 }
 
 /// Remuestrea un buffer RGBA opaco con Lanczos3 (mismo filtro que las hojas).
@@ -891,7 +885,7 @@ impl Pdf {
             return Ok(chunk);
         }
         let (img, _) = codecs::decode(png).map_err(err)?;
-        Ok(b.add_page(&img.to_rgb8()))
+        Ok(b.add_page(&img.into_rgb8()))
     }
 
     pub fn page_count(&self) -> usize {

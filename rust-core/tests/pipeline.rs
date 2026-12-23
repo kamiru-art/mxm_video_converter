@@ -11,7 +11,7 @@ use serde_json::json;
 use std::collections::HashMap;
 
 /// Fotograma sintético reconocible: color base + franja diagonal.
-fn synth_frame(w: usize, h: usize, base: [u8; 3]) -> (FrameInput, [u8; 3]) {
+fn synth_frame(w: usize, h: usize, base: [u8; 3]) -> (FrameInput<'static>, [u8; 3]) {
     let mut rgba = Vec::with_capacity(w * h * 4);
     for y in 0..h {
         for x in 0..w {
@@ -24,7 +24,7 @@ fn synth_frame(w: usize, h: usize, base: [u8; 3]) -> (FrameInput, [u8; 3]) {
         FrameInput {
             w,
             h,
-            rgba: Some(FramePixels::Rgba8(rgba)),
+            rgba: Some(FramePixels::Rgba8(rgba.into())),
             has_alpha: false,
             orig_name: "f.png".into(),
             orig_file: None,
@@ -515,7 +515,7 @@ fn transparent_frames_take_the_chosen_alpha_colour() {
     let transparent = |w: usize, h: usize| FrameInput {
         w,
         h,
-        rgba: Some(FramePixels::Rgba8(vec![0u8; w * h * 4])),
+        rgba: Some(FramePixels::Rgba8(vec![0u8; w * h * 4].into())),
         has_alpha: true,
         orig_name: "f.tif".into(),
         orig_file: None,
