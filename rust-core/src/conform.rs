@@ -16,7 +16,7 @@
 //! - sólo un fotograma de otro tamaño de verdad se encaja con Lanczos3,
 //!   en su profundidad.
 
-use crate::codecs::{decode_checked, encode_png};
+use crate::codecs::{decode_checked, encode_png, orientation, swaps_sides};
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, Pixel, Rgb, Rgba};
 
@@ -37,10 +37,13 @@ pub fn probe(bytes: &[u8]) -> Result<ImageInfo, String> {
     let fmt = image::guess_format(bytes).map_err(|e| format!("Unrecognized format: {e}"))?;
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
     reader.set_format(fmt);
-    let dec = reader
+    let mut dec = reader
         .into_decoder()
         .map_err(|e| format!("Could not read the image header: {e}"))?;
-    let (w, h) = dec.dimensions();
+    let (mut w, mut h) = dec.dimensions();
+    if swaps_sides(orientation(&mut dec, fmt)) {
+        std::mem::swap(&mut w, &mut h); // el tamaño que se ve, no el del sensor
+    }
     let color = dec.color_type();
     Ok(ImageInfo {
         w,
