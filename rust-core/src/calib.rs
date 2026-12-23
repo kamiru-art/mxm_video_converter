@@ -206,7 +206,8 @@ pub fn render_printer_test(paper: &str, dpi: u32) -> Rgb {
     canvas
 }
 
-/// Resultado de `align_to_canonical`: (warp RGB8, escala, esquinas refinadas por id).
+/// Resultado de `align_to_canonical`: (warp RGB8, escala, esquinas refinadas
+/// por id de los marcadores que casan con el enderezado).
 type Aligned = (Rgb, f64, HashMap<u32, [Pt; 4]>);
 
 /// Alinea el escaneo de una carta al lienzo canónico (con espejo automático).
@@ -224,7 +225,7 @@ fn align_to_canonical(mut img: DynImg, cal: &CalGeometry, mode: &str) -> Result<
     } else {
         "ambas"
     };
-    let refined = refine_corners_fullres(&img, &det.found, Dict::Dict4x4_50, mode, polaridad);
+    let mut refined = refine_corners_fullres(&img, &det.found, Dict::Dict4x4_50, mode, polaridad);
     let bboxes_json = json!(cal
         .marker_bboxes
         .iter()
@@ -245,9 +246,11 @@ fn align_to_canonical(mut img: DynImg, cal: &CalGeometry, mode: &str) -> Result<
     // puntos que sortea el RANSAC y los últimos decimales de la curva
     let mut ids: Vec<&u32> = refined.keys().collect();
     ids.sort();
+    let mut used: Vec<u32> = Vec::new();
     for mid in ids {
         let corners = &refined[mid];
         if let Some(b) = cal.marker_bboxes.get(mid) {
+            used.push(*mid);
             let bf = [b[0] as f64, b[1] as f64, b[2] as f64, b[3] as f64];
             let bc = bbox_corners(bf);
             for k in 0..4 {
@@ -256,8 +259,15 @@ fn align_to_canonical(mut img: DynImg, cal: &CalGeometry, mode: &str) -> Result<
             }
         }
     }
-    let (m, _) = find_homography_ransac(&src, &dst, 12.0)
+    let (m, inliers) = find_homography_ransac(&src, &dst, 12.0)
         .ok_or_else(|| "Could not align the scan (degenerate homography).".to_string())?;
+    // un marcador leído donde no es no cuenta en el enderezado, y tampoco
+    // debe contar en la escala de impresión que se mide con ellos
+    for (mid, corners) in used.iter().zip(inliers.chunks(4)) {
+        if corners.contains(&false) {
+            refined.remove(mid);
+        }
+    }
     let out_w = (cal.page_w as f64 * s).round() as usize;
     let out_h = (cal.page_h as f64 * s).round() as usize;
     // El área se comprueba en `fits_image_budget` (i128): en usize, que en
