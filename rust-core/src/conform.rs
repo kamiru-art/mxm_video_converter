@@ -18,7 +18,7 @@
 
 use crate::codecs::{decode_checked, encode_png, orientation, swaps_sides};
 use image::imageops::{self, FilterType};
-use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, Pixel, Rgb, Rgba};
+use image::{ImageBuffer, ImageDecoder, ImageFormat, Pixel, Rgb, Rgba};
 
 /// Lo que dice la cabecera de una imagen, sin decodificar los píxeles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,20 +125,16 @@ pub fn conform_png(
         return Err(format!("Impossible output size ({ow}×{oh})."));
     }
     let img = decode_checked(bytes)?.img;
-    let out = match (sixteen, alpha) {
-        (true, true) => {
-            DynamicImage::ImageRgba16(place(img.into_rgba16(), ow, oh, Rgba([0, 0, 0, 0])))
-        }
-        (false, true) => {
-            DynamicImage::ImageRgba8(place(img.into_rgba8(), ow, oh, Rgba([0, 0, 0, 0])))
-        }
+    match (sixteen, alpha) {
+        (true, true) => encode_png(&place(img.into_rgba16(), ow, oh, Rgba([0, 0, 0, 0]))),
+        (false, true) => encode_png(&place(img.into_rgba8(), ow, oh, Rgba([0, 0, 0, 0]))),
         (true, false) => {
             let rgb = if img.color().has_alpha() {
                 flatten(img.into_rgba16(), 65535)
             } else {
                 img.into_rgb16()
             };
-            DynamicImage::ImageRgb16(place(rgb, ow, oh, Rgb([65535; 3])))
+            encode_png(&place(rgb, ow, oh, Rgb([65535; 3])))
         }
         (false, false) => {
             let rgb = if img.color().has_alpha() {
@@ -146,10 +142,9 @@ pub fn conform_png(
             } else {
                 img.into_rgb8()
             };
-            DynamicImage::ImageRgb8(place(rgb, ow, oh, Rgb([255; 3])))
+            encode_png(&place(rgb, ow, oh, Rgb([255; 3])))
         }
-    };
-    encode_png(out)
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +158,7 @@ mod tests {
     use super::*;
     use crate::codecs::encode_tiff_dyn;
     use crate::img::{DynImg, Rgb16};
+    use image::DynamicImage;
 
     fn png16(w: u32, h: u32, f: impl Fn(u32, u32) -> [u16; 3]) -> Vec<u8> {
         let img = ImageBuffer::<Rgb<u16>, Vec<u16>>::from_fn(w, h, |x, y| Rgb(f(x, y)));

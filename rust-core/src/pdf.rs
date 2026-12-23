@@ -35,11 +35,11 @@ pub struct PdfBuilder {
 /// 8 o 16 bits, sin entrelazado, y su flujo zlib (los IDAT concatenados).
 /// El predictor PNG del PDF entiende los dos: 16 bits por componente es
 /// PDF 1.5, que es la versión que declara el archivo.
-struct PngRgb8 {
+struct PngRgb8<'a> {
     w: usize,
     h: usize,
     depth: u8,
-    idat: Vec<u8>,
+    idat: Vec<&'a [u8]>,
 }
 
 fn be32(b: &[u8]) -> usize {
@@ -48,7 +48,7 @@ fn be32(b: &[u8]) -> usize {
 
 /// None si el PNG no es RGB de 8 o 16 bits sin entrelazar (o está mal formado):
 /// entonces se decodifica y se comprime como antes.
-fn parse_png_rgb8(png: &[u8]) -> Option<PngRgb8> {
+fn parse_png_rgb8(png: &[u8]) -> Option<PngRgb8<'_>> {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if png.len() < 8 || &png[..8] != SIG {
         return None;
@@ -82,13 +82,13 @@ fn parse_png_rgb8(png: &[u8]) -> Option<PngRgb8> {
                 bits = depth;
                 seen_ihdr = true;
             }
-            b"IDAT" => idat.extend_from_slice(data),
+            b"IDAT" => idat.push(data),
             b"IEND" => break,
             _ => {}
         }
         pos = end + 4; // + CRC
     }
-    if !seen_ihdr || w == 0 || h == 0 || idat.is_empty() {
+    if !seen_ihdr || w == 0 || h == 0 || idat.iter().all(|d| d.is_empty()) {
         return None;
     }
     Some(PngRgb8 {
@@ -116,21 +116,25 @@ impl PdfBuilder {
         }
     }
 
-    /// Escribe un objeto en `out` y apunta su desplazamiento.
-    fn object(&mut self, out: &mut Vec<u8>, num: usize, body: &[u8]) {
+    /// Escribe un objeto (su cuerpo, en trozos) en `out` y apunta su
+    /// desplazamiento.
+    fn object(&mut self, out: &mut Vec<u8>, num: usize, body: &[&[u8]]) {
         while self.offsets.len() < num {
             self.offsets.push(None);
         }
         self.offsets[num - 1] = Some(self.written + out.len() as u64);
         out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
-        out.extend_from_slice(body);
+        for part in body {
+            out.extend_from_slice(part);
+        }
         out.extend_from_slice(b"\nendobj\n");
     }
 
     /// Una página: imagen, contenido y objeto de página. `params` es el
     /// diccionario extra del flujo de imagen (los DecodeParms del PNG).
-    fn page(&mut self, w: usize, h: usize, bits: u8, stream: &[u8], params: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(stream.len() + 512);
+    fn page(&mut self, w: usize, h: usize, bits: u8, stream: &[&[u8]], params: &str) -> Vec<u8> {
+        let length: usize = stream.iter().map(|s| s.len()).sum();
+        let mut out = Vec::with_capacity(length + 1024);
         self.header(&mut out);
         let i = self.page_objs.len();
         let image_obj = self.offsets.len() + 1;
@@ -139,29 +143,30 @@ impl PdfBuilder {
         let pw = w as f64 * 72.0 / self.dpi;
         let ph = h as f64 * 72.0 / self.dpi;
 
-        let mut iobj = format!(
+        let dict = format!(
             "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
              /ColorSpace /DeviceRGB /BitsPerComponent {bits} /Filter /FlateDecode{params} \
-             /Length {} >>\nstream\n",
-            stream.len()
-        )
-        .into_bytes();
-        iobj.extend_from_slice(stream);
-        iobj.extend_from_slice(b"\nendstream");
-        self.object(&mut out, image_obj, &iobj);
+             /Length {length} >>\nstream\n"
+        );
+        // el flujo va directo al bloque de salida, sin copias intermedias
+        let mut body = vec![dict.as_bytes()];
+        body.extend_from_slice(stream);
+        body.push(b"\nendstream");
+        self.object(&mut out, image_obj, &body);
 
         let content = format!("q\n{pw:.2} 0 0 {ph:.2} 0 0 cm\n/Im{i} Do\nQ\n");
-        let mut cobj = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
-        cobj.extend_from_slice(content.as_bytes());
-        cobj.extend_from_slice(b"\nendstream");
-        self.object(&mut out, content_obj, &cobj);
+        let cobj = format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        );
+        self.object(&mut out, content_obj, &[cobj.as_bytes()]);
 
         let pobj = format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] \
              /Resources << /XObject << /Im{i} {image_obj} 0 R >> >> \
              /Contents {content_obj} 0 R >>"
         );
-        self.object(&mut out, page_obj, pobj.as_bytes());
+        self.object(&mut out, page_obj, &[pobj.as_bytes()]);
         self.page_objs.push(page_obj);
         self.written += out.len() as u64;
         out
@@ -173,7 +178,7 @@ impl PdfBuilder {
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
         enc.write_all(&img.data).unwrap();
         let compressed = enc.finish().unwrap();
-        self.page(img.w, img.h, 8, &compressed, "")
+        self.page(img.w, img.h, 8, &[&compressed], "")
     }
 
     /// Añade una página desde un PNG RGB de 8 bits sin volver a comprimir:
@@ -204,8 +209,8 @@ impl PdfBuilder {
             kids.join(" "),
             self.page_objs.len()
         );
-        self.object(&mut out, 2, pages.as_bytes());
-        self.object(&mut out, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        self.object(&mut out, 2, &[pages.as_bytes()]);
+        self.object(&mut out, 1, &[b"<< /Type /Catalog /Pages 2 0 R >>"]);
         let xref_pos = self.written + out.len() as u64;
         if xref_pos > 9_999_999_999 {
             return Err(format!(
@@ -300,7 +305,7 @@ mod tests {
         let text = String::from_utf8_lossy(&first);
         assert!(text.contains("/Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 64"));
         assert!(text.contains("/Width 64 /Height 48"));
-        let idat = parse_png_rgb8(&png).unwrap().idat;
+        let idat = parse_png_rgb8(&png).unwrap().idat.concat();
         assert!(
             first.windows(idat.len()).any(|w| w == idat.as_slice()),
             "IDAT no está tal cual"
