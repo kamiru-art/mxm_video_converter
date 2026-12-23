@@ -297,41 +297,70 @@ fn warp_generic<T: Copy + Into<f64>>(
 ) -> Vec<T> {
     // m: src→dst; muestreamos con la inversa
     let minv = invert_h(m).unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-    let mut out = Vec::with_capacity(out_w * out_h * 3);
-    for _ in 0..out_w * out_h {
-        out.extend_from_slice(&fill);
-    }
-    let swi = sw as i64;
-    let shi = sh as i64;
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let (sx, sy) = apply_h(&minv, (x as f64, y as f64));
-            if sx < -1.5 || sy < -1.5 || sx > sw as f64 + 0.5 || sy > sh as f64 + 0.5 {
-                continue;
-            }
-            let x0 = sx.floor();
-            let y0 = sy.floor();
-            let wx = cubic_w(sx - x0);
-            let wy = cubic_w(sy - y0);
-            let xi = x0 as i64;
-            let yi = y0 as i64;
-            let o = (y * out_w + x) * 3;
-            for c in 0..3 {
-                let mut acc = 0.0f64;
-                for j in 0..4 {
-                    let yy = (yi - 1 + j as i64).clamp(0, shi - 1) as usize;
-                    let mut rowacc = 0.0f64;
-                    for i in 0..4 {
-                        let xx = (xi - 1 + i as i64).clamp(0, swi - 1) as usize;
-                        rowacc += wx[i] * data[(yy * sw + xx) * 3 + c].into();
-                    }
-                    acc += wy[j] * rowacc;
-                }
-                out[o + c] = to_t(acc.clamp(0.0, maxv));
-            }
+    let mut out = fill.repeat(out_w * out_h);
+    if out_w > 0 {
+        for (y, row) in out.chunks_mut(out_w * 3).enumerate() {
+            warp_row(data, sw, sh, &minv, y, maxv, &to_t, row);
         }
     }
     out
+}
+
+/// Una fila de `warp_generic`. Sin incrustar, para que Chrome pueda
+/// pasar al código optimizado a mitad de la primera hoja (ver
+/// `img::blend_cols`).
+#[inline(never)]
+fn warp_row<T: Copy + Into<f64>>(
+    data: &[T],
+    sw: usize,
+    sh: usize,
+    minv: &H3,
+    y: usize,
+    maxv: f64,
+    to_t: &impl Fn(f64) -> T,
+    out: &mut [T],
+) {
+    let (swi, shi) = (sw as i64, sh as i64);
+    for (x, o) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let (sx, sy) = apply_h(minv, (x as f64, y as f64));
+        if sx < -1.5 || sy < -1.5 || sx > sw as f64 + 0.5 || sy > sh as f64 + 0.5 {
+            continue;
+        }
+        let x0 = sx.floor();
+        let y0 = sy.floor();
+        let wx = cubic_w(sx - x0);
+        let wy = cubic_w(sy - y0);
+        let xi = x0 as i64;
+        let yi = y0 as i64;
+        // lejos del borde las cuatro muestras de cada fila van seguidas: se
+        // leen de una vez, sin recortar cada coordenada
+        let inside = xi >= 1 && xi + 2 < swi;
+        let mut acc = [0.0f64; 3];
+        for j in 0..4 {
+            let yy = (yi - 1 + j as i64).clamp(0, shi - 1) as usize;
+            let mut rowacc = [0.0f64; 3];
+            if inside {
+                let at = (yy * sw + xi as usize - 1) * 3;
+                let px: &[T; 12] = data[at..at + 12].try_into().unwrap();
+                for i in 0..4 {
+                    for c in 0..3 {
+                        rowacc[c] += wx[i] * px[i * 3 + c].into();
+                    }
+                }
+            } else {
+                for i in 0..4 {
+                    let xx = (xi - 1 + i as i64).clamp(0, swi - 1) as usize;
+                    for c in 0..3 {
+                        rowacc[c] += wx[i] * data[(yy * sw + xx) * 3 + c].into();
+                    }
+                }
+            }
+            for c in 0..3 {
+                acc[c] += wy[j] * rowacc[c];
+            }
+        }
+        *o = acc.map(|v| to_t(v.clamp(0.0, maxv)));
+    }
 }
 
 /// Equivalente a cv2.warpPerspective(img, M, (out_w, out_h)) con interpolación

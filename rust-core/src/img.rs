@@ -140,51 +140,10 @@ impl DynImg {
         }
         let dw = ((w as f64 / f) as usize).max(1);
         let dh = ((h as f64 / f) as usize).max(1);
-        let mut data = Vec::with_capacity(dw * dh * 3);
-        let sample = |x1: usize, y1: usize, x2: usize, y2: usize| -> [u8; 3] {
-            let mut acc = [0.0f64; 3];
-            let mut n = 0.0f64;
-            match self {
-                DynImg::U8(i) => {
-                    for y in y1..y2.min(h) {
-                        for x in x1..x2.min(w) {
-                            let o = (y * w + x) * 3;
-                            for c in 0..3 {
-                                acc[c] += i.data[o + c] as f64;
-                            }
-                            n += 1.0;
-                        }
-                    }
-                }
-                DynImg::U16(i) => {
-                    for y in y1..y2.min(h) {
-                        for x in x1..x2.min(w) {
-                            let o = (y * w + x) * 3;
-                            for c in 0..3 {
-                                acc[c] += (i.data[o + c] >> 8) as f64;
-                            }
-                            n += 1.0;
-                        }
-                    }
-                }
-            }
-            let n = n.max(1.0);
-            [
-                (acc[0] / n).round() as u8,
-                (acc[1] / n).round() as u8,
-                (acc[2] / n).round() as u8,
-            ]
+        let data = match self {
+            DynImg::U8(i) => area_mean(&i.data, w, h, dw, dh, f, |v| v as u32),
+            DynImg::U16(i) => area_mean(&i.data, w, h, dw, dh, f, |v| (v >> 8) as u32),
         };
-        for dy in 0..dh {
-            let y1 = (dy as f64 * f) as usize;
-            let y2 = (((dy + 1) as f64 * f).ceil() as usize).max(y1 + 1);
-            for dx in 0..dw {
-                let x1 = (dx as f64 * f) as usize;
-                let x2 = (((dx + 1) as f64 * f).ceil() as usize).max(x1 + 1);
-                let p = sample(x1, y1, x2, y2);
-                data.extend_from_slice(&p);
-            }
-        }
         (Rgb { w: dw, h: dh, data }, f)
     }
 
@@ -208,11 +167,70 @@ impl DynImg {
             }
         }
     }
+    /// `to_rgb8` de una imagen que ya no hace falta: la de 8 bits se mueve.
+    pub fn into_rgb8(self) -> Rgb {
+        match self {
+            DynImg::U8(i) => i,
+            deep => deep.to_rgb8(),
+        }
+    }
     pub fn flip_horizontal(&mut self) {
         match self {
             DynImg::U8(i) => flip_h(&mut i.data, i.w, i.h, 3),
             DynImg::U16(i) => flip_h(&mut i.data, i.w, i.h, 3),
         }
+    }
+}
+
+/// Media de cada bloque de `f`×`f` píxeles, en 8 bits (`to8` da el valor de
+/// cada muestra). Las sumas son enteras: el bloque mayor (65536 px en 240,
+/// unos 75.000 píxeles de 255) queda muy lejos de llenar un u32.
+fn area_mean<T: Copy>(
+    data: &[T],
+    w: usize,
+    h: usize,
+    dw: usize,
+    dh: usize,
+    f: f64,
+    to8: impl Fn(T) -> u32,
+) -> Vec<u8> {
+    let span = |d: usize, n: usize| {
+        let lo = (d as f64 * f) as usize;
+        let hi = (((d + 1) as f64 * f).ceil() as usize).max(lo + 1);
+        (lo.min(n), hi.min(n))
+    };
+    let cols: Vec<(usize, usize)> = (0..dw).map(|d| span(d, w)).collect();
+    let mut out = Vec::with_capacity(dw * dh * 3);
+    for dy in 0..dh {
+        let (y1, y2) = span(dy, h);
+        area_mean_row(&data[y1 * w * 3..y2 * w * 3], w, &cols, &to8, &mut out);
+    }
+    out
+}
+
+/// Una fila de `area_mean`: `rows` son las filas de la imagen que promedia, y
+/// `cols` las columnas de cada píxel (aparte y sin incrustar: ver
+/// `blend_cols`).
+#[inline(never)]
+fn area_mean_row<T: Copy>(
+    rows: &[T],
+    w: usize,
+    cols: &[(usize, usize)],
+    to8: &impl Fn(T) -> u32,
+    out: &mut Vec<u8>,
+) {
+    let rows = rows.as_chunks::<3>().0;
+    for &(x1, x2) in cols {
+        let mut acc = [0u32; 3];
+        for row in rows.chunks(w) {
+            for p in &row[x1..x2] {
+                for c in 0..3 {
+                    acc[c] += to8(p[c]);
+                }
+            }
+        }
+        let n = (((x2 - x1) * (rows.len() / w)) as f64).max(1.0);
+        out.extend(acc.map(|a| (a as f64 / n).round() as u8));
     }
 }
 
@@ -255,14 +273,10 @@ impl Rgb16 {
             self.data[d..d + n * 3].copy_from_slice(&src.data[o..o + n * 3]);
         }
     }
-    pub fn flip_horizontal(&self) -> Rgb16 {
-        let mut data = self.data.clone();
-        flip_h(&mut data, self.w, self.h, 3);
-        Rgb16 {
-            w: self.w,
-            h: self.h,
-            data,
-        }
+    /// La imagen espejada, en el mismo búfer.
+    pub fn into_mirrored(mut self) -> Rgb16 {
+        flip_h(&mut self.data, self.w, self.h, 3);
+        self
     }
 }
 
@@ -344,6 +358,11 @@ impl Rgb {
             h: self.h,
             data: d,
         }
+    }
+    /// La imagen espejada, en el mismo búfer.
+    pub fn into_mirrored(mut self) -> Rgb {
+        flip_h(&mut self.data, self.w, self.h, 3);
+        self
     }
     /// Pega `src` con su esquina superior-izquierda en (x, y), recortando al lienzo.
     pub fn paste(&mut self, src: &Rgb, x: i64, y: i64) {
@@ -482,56 +501,87 @@ fn build_weights(src_n: usize, dst_n: usize, f: Filter) -> Weights {
     Weights { entries }
 }
 
-fn resize_channels(
-    src: &[u8],
-    sw: usize,
-    sh: usize,
-    ch: usize,
-    dw: usize,
-    dh: usize,
+// Las pasadas van fila a fila, cada una en su función y sin incrustar. El
+// motor de Chrome arranca el WebAssembly con código sin optimizar y sólo usa
+// el optimizado cuando una función VUELVE a llamarse: con la imagen entera en
+// una sola llamada, la primera hoja o el primer escaneo de cada worker (y los
+// workers se reciclan) corría de principio a fin en el código lento.
+
+/// Una fila de la pasada horizontal, de `CH` canales entrelazados: cada píxel
+/// de `out` es la suma con sus pesos de los de `row`.
+#[inline(never)]
+pub(crate) fn blend_cols<T: Copy + Into<f32>, const CH: usize>(
+    row: &[T],
+    weights: &[(usize, Vec<f32>)],
+    out: &mut [f32],
+) {
+    let row = row.as_chunks::<CH>().0;
+    for (o, (lo, ws)) in out.as_chunks_mut::<CH>().0.iter_mut().zip(weights) {
+        let mut acc = [0.0f32; CH];
+        for (&w, p) in ws.iter().zip(&row[*lo..]) {
+            for c in 0..CH {
+                acc[c] += w * p[c].into();
+            }
+        }
+        *o = acc;
+    }
+}
+
+/// Una fila de la pasada vertical: la suma de las filas `lo`.. de `tmp` con
+/// sus pesos. Avanza fila a fila y no columna a columna, que saltaba una fila
+/// entera de memoria en cada muestra.
+#[inline(never)]
+pub(crate) fn blend_rows(tmp: &[f32], lo: usize, ws: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    out.fill(0.0);
+    for (k, &w) in ws.iter().enumerate() {
+        for (o, v) in out.iter_mut().zip(&tmp[(lo + k) * n..(lo + k + 1) * n]) {
+            *o += w * v;
+        }
+    }
+}
+
+fn resize_channels<T: Copy + Into<f32>, const CH: usize>(
+    src: &[T],
+    (sw, sh): (usize, usize),
+    (dw, dh): (usize, usize),
     f: Filter,
-) -> Vec<u8> {
+    to_t: impl Fn(f32) -> T,
+) -> Vec<T> {
     // Horizontal y luego vertical, acumulando en f32.
     let wx = build_weights(sw, dw, f);
     let wy = build_weights(sh, dh, f);
-    let mut tmp = vec![0.0f32; dw * sh * ch];
-    for y in 0..sh {
-        let row = &src[y * sw * ch..(y + 1) * sw * ch];
-        for (d, (lo, ws)) in wx.entries.iter().enumerate() {
-            let mut acc = [0.0f32; 4];
-            for (k, &w) in ws.iter().enumerate() {
-                let i = (lo + k) * ch;
-                for c in 0..ch {
-                    acc[c] += w * row[i + c] as f32;
-                }
-            }
-            let o = (y * dw + d) * ch;
-            tmp[o..o + ch].copy_from_slice(&acc[..ch]);
-        }
+    let mut tmp = vec![0.0f32; dw * sh * CH];
+    for (row, out) in src.chunks(sw * CH).zip(tmp.chunks_mut(dw * CH)) {
+        blend_cols::<T, CH>(row, &wx.entries, out);
     }
-    let mut out = vec![0u8; dw * dh * ch];
-    for (d, (lo, ws)) in wy.entries.iter().enumerate() {
-        for x in 0..dw {
-            let mut acc = [0.0f32; 4];
-            for (k, &w) in ws.iter().enumerate() {
-                let i = ((lo + k) * dw + x) * ch;
-                for c in 0..ch {
-                    acc[c] += w * tmp[i + c];
-                }
-            }
-            let o = (d * dw + x) * ch;
-            for c in 0..ch {
-                out[o + c] = acc[c].round().clamp(0.0, 255.0) as u8;
-            }
-        }
+    let mut out = Vec::with_capacity(dw * dh * CH);
+    let mut row = vec![0.0f32; dw * CH];
+    for (lo, ws) in &wy.entries {
+        blend_rows(&tmp, *lo, ws, &mut row);
+        out.extend(row.iter().map(|&v| to_t(v)));
     }
     out
+}
+
+fn to_u8(v: f32) -> u8 {
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+fn to_u16(v: f32) -> u16 {
+    v.round().clamp(0.0, 65535.0) as u16
 }
 
 /// RGBA plano (canvas del navegador) con Lanczos3. Solo para imágenes
 /// opacas: el alfa se remuestrea sin premultiplicar.
 pub fn resize_rgba_bytes(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
-    resize_channels(src, sw, sh, 4, dw.max(1), dh.max(1), Filter::Lanczos3)
+    resize_channels::<u8, 4>(
+        src,
+        (sw, sh),
+        (dw.max(1), dh.max(1)),
+        Filter::Lanczos3,
+        to_u8,
+    )
 }
 
 pub fn resize_rgb(src: &Rgb, dw: usize, dh: usize, f: Filter) -> Rgb {
@@ -539,7 +589,7 @@ pub fn resize_rgb(src: &Rgb, dw: usize, dh: usize, f: Filter) -> Rgb {
     Rgb {
         w: dw,
         h: dh,
-        data: resize_channels(&src.data, src.w, src.h, 3, dw, dh, f),
+        data: resize_channels::<u8, 3>(&src.data, (src.w, src.h), (dw, dh), f, to_u8),
     }
 }
 
@@ -548,53 +598,8 @@ pub fn resize_gray(src: &Gray, dw: usize, dh: usize, f: Filter) -> Gray {
     Gray {
         w: dw,
         h: dh,
-        data: resize_channels(&src.data, src.w, src.h, 1, dw, dh, f),
+        data: resize_channels::<u8, 1>(&src.data, (src.w, src.h), (dw, dh), f, to_u8),
     }
-}
-
-fn resize_channels_u16(
-    src: &[u16],
-    sw: usize,
-    sh: usize,
-    dw: usize,
-    dh: usize,
-    f: Filter,
-) -> Vec<u16> {
-    let ch = 3usize;
-    let wx = build_weights(sw, dw, f);
-    let wy = build_weights(sh, dh, f);
-    let mut tmp = vec![0.0f32; dw * sh * ch];
-    for y in 0..sh {
-        let row = &src[y * sw * ch..(y + 1) * sw * ch];
-        for (d, (lo, ws)) in wx.entries.iter().enumerate() {
-            let mut acc = [0.0f32; 3];
-            for (k, &w) in ws.iter().enumerate() {
-                let i = (lo + k) * ch;
-                for c in 0..3 {
-                    acc[c] += w * row[i + c] as f32;
-                }
-            }
-            let o = (y * dw + d) * ch;
-            tmp[o..o + 3].copy_from_slice(&acc);
-        }
-    }
-    let mut out = vec![0u16; dw * dh * ch];
-    for (d, (lo, ws)) in wy.entries.iter().enumerate() {
-        for x in 0..dw {
-            let mut acc = [0.0f32; 3];
-            for (k, &w) in ws.iter().enumerate() {
-                let i = ((lo + k) * dw + x) * ch;
-                for c in 0..3 {
-                    acc[c] += w * tmp[i + c];
-                }
-            }
-            let o = (d * dw + x) * ch;
-            for c in 0..3 {
-                out[o + c] = acc[c].round().clamp(0.0, 65535.0) as u16;
-            }
-        }
-    }
-    out
 }
 
 /// Reescala conservando la profundidad (para "reescalar al tamaño original").
@@ -605,7 +610,7 @@ pub fn resize_dyn(src: &DynImg, dw: usize, dh: usize, f: Filter) -> DynImg {
         DynImg::U16(i) => DynImg::U16(Rgb16 {
             w: dw,
             h: dh,
-            data: resize_channels_u16(&i.data, i.w, i.h, dw, dh, f),
+            data: resize_channels::<u16, 3>(&i.data, (i.w, i.h), (dw, dh), f, to_u16),
         }),
     }
 }

@@ -4,7 +4,10 @@
 
 use crate::img::{DynImg, Rgb, Rgb16};
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat};
+use image::{
+    DynamicImage, EncodableLayout, ImageBuffer, ImageDecoder, ImageFormat, Pixel,
+    PixelWithColorType,
+};
 
 pub const MAX_DECODE_PIXELS: u64 = MAX_CORE_PIXELS;
 
@@ -237,7 +240,12 @@ pub fn decode_rgba8(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize, bool, bool),
 /// tarda 0,24 s y ocupa 40 MB; el nivel 1, 0,36 s y 30,7 MB; el nivel 6 por
 /// defecto de zlib, 2,4 s y 29,1 MB. Los mismos píxeles en los tres: el
 /// nivel 1 es casi todo el ahorro de espacio por una fracción del tiempo.
-pub fn encode_png(img: DynamicImage) -> Result<Vec<u8>, String> {
+pub fn encode_png<P, C>(img: &ImageBuffer<P, C>) -> Result<Vec<u8>, String>
+where
+    P: Pixel + PixelWithColorType,
+    [P::Subpixel]: EncodableLayout,
+    C: std::ops::Deref<Target = [P::Subpixel]>,
+{
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     let mut out = Vec::new();
     let enc =
@@ -247,63 +255,47 @@ pub fn encode_png(img: DynamicImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Los píxeles vistos como imagen del crate `image`, prestados: codificar una
+/// hoja o un recorte no necesita otra copia entera de ella.
+fn view8(img: &Rgb) -> ImageBuffer<image::Rgb<u8>, &[u8]> {
+    ImageBuffer::from_raw(img.w as u32, img.h as u32, &img.data[..]).unwrap()
+}
+
+fn view16(img: &Rgb16) -> ImageBuffer<image::Rgb<u16>, &[u16]> {
+    ImageBuffer::from_raw(img.w as u32, img.h as u32, &img.data[..]).unwrap()
+}
+
 /// Codifica una imagen RGB de 8 bits a PNG.
 pub fn encode_png_rgb(img: &Rgb) -> Vec<u8> {
-    let buf = image::RgbImage::from_raw(img.w as u32, img.h as u32, img.data.clone()).unwrap();
-    encode_png(DynamicImage::ImageRgb8(buf)).expect("PNG en memoria")
+    encode_png(&view8(img)).expect("PNG en memoria")
 }
 
 /// Codifica conservando la profundidad (PNG de 16 bits si aplica).
 pub fn encode_png_dyn(img: &DynImg) -> Vec<u8> {
     match img {
         DynImg::U8(i) => encode_png_rgb(i),
-        DynImg::U16(i) => {
-            let buf = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(
-                i.w as u32,
-                i.h as u32,
-                i.data.clone(),
-            )
-            .unwrap();
-            encode_png(DynamicImage::ImageRgb16(buf)).expect("PNG16 en memoria")
-        }
+        DynImg::U16(i) => encode_png(&view16(i)).expect("PNG16 en memoria"),
     }
 }
 
 /// TIFF conservando la profundidad (para imprentas que piden TIFF).
 pub fn encode_tiff_dyn(img: &DynImg) -> Vec<u8> {
     let mut out = Vec::new();
+    let enc = image::codecs::tiff::TiffEncoder::new(std::io::Cursor::new(&mut out));
     match img {
-        DynImg::U8(i) => {
-            let buf = image::RgbImage::from_raw(i.w as u32, i.h as u32, i.data.clone()).unwrap();
-            DynamicImage::ImageRgb8(buf)
-                .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Tiff)
-                .expect("TIFF en memoria");
-        }
-        DynImg::U16(i) => {
-            let buf = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(
-                i.w as u32,
-                i.h as u32,
-                i.data.clone(),
-            )
-            .unwrap();
-            DynamicImage::ImageRgb16(buf)
-                .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Tiff)
-                .expect("TIFF16 en memoria");
-        }
+        DynImg::U8(i) => view8(i).write_with_encoder(enc),
+        DynImg::U16(i) => view16(i).write_with_encoder(enc),
     }
+    .expect("TIFF en memoria");
     out
 }
 
 /// JPEG para miniaturas e informes (calidad 82 como la app original).
 pub fn encode_jpeg_rgb(img: &Rgb, quality: u8) -> Vec<u8> {
-    let buf = image::RgbImage::from_raw(img.w as u32, img.h as u32, img.data.clone()).unwrap();
     let mut out = Vec::new();
-    {
-        let mut cursor = std::io::Cursor::new(&mut out);
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality);
-        enc.encode_image(&DynamicImage::ImageRgb8(buf))
-            .expect("JPEG en memoria");
-    }
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode_image(&view8(img))
+        .expect("JPEG en memoria");
     out
 }
 

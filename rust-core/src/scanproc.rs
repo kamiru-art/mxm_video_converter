@@ -2,7 +2,7 @@
 //! Alinea cada escaneo con los marcadores ArUco (multi-estrategia, espejo y
 //! polaridad automáticos), lo identifica por QR y recorta cada fotograma.
 
-use crate::aruco::{detect_markers, params_for_mode, Dict};
+use crate::aruco::{detect_markers, params_for_mode, DetectorParams, Dict};
 use crate::bleedfill::{self, FillCtx, FillMode, SourceBounds};
 use crate::geometry::{apply_h, find_homography_ransac, Pt, H3};
 use crate::img::{DynImg, Gray, Rgb};
@@ -11,6 +11,8 @@ use crate::layoutfile;
 use crate::qr::{decode_qr_rgb, parse_qr_payload, qr_field};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 pub const PROXY_SIDES: [usize; 2] = [2400, 1200];
@@ -87,27 +89,75 @@ pub fn is_cyan_mode(mode: &str) -> bool {
     m.starts_with("cyan") || m.starts_with("cian")
 }
 
-fn gray_variants_base(rgb: &Rgb, mode: &str) -> Vec<(String, Gray)> {
-    let gray = rgb.to_gray();
-    let red = rgb.red_channel();
-    if is_cyan_mode(mode) {
-        vec![
-            ("canal_rojo".into(), red.clone()),
-            ("rojo_aplanado".into(), flat_field(&red)),
-            ("canal_rojo_clahe".into(), clahe(&red, 3.0, 8)),
-            ("gris".into(), gray.clone()),
-            ("gris_clahe".into(), clahe(&gray, 3.0, 8)),
-            ("gris_norm".into(), normalize_minmax(&gray)),
-        ]
-    } else {
-        vec![
-            ("gris".into(), gray.clone()),
-            ("canal_rojo".into(), red.clone()),
-            ("gris_clahe".into(), clahe(&gray, 3.0, 8)),
-            ("canal_rojo_clahe".into(), clahe(&red, 3.0, 8)),
-            ("rojo_aplanado".into(), flat_field(&red)),
-            ("gris_norm".into(), normalize_minmax(&gray)),
-        ]
+/// Una forma de llevar el escaneo a grises antes de buscar marcadores.
+#[derive(Clone, Copy)]
+enum Variant {
+    Gris,
+    Rojo,
+    GrisClahe,
+    RojoClahe,
+    RojoAplanado,
+    GrisNorm,
+}
+
+impl Variant {
+    fn name(self) -> &'static str {
+        match self {
+            Variant::Gris => "gris",
+            Variant::Rojo => "canal_rojo",
+            Variant::GrisClahe => "gris_clahe",
+            Variant::RojoClahe => "canal_rojo_clahe",
+            Variant::RojoAplanado => "rojo_aplanado",
+            Variant::GrisNorm => "gris_norm",
+        }
+    }
+
+    /// El orden en que se prueban: primero la que suele bastar en cada modo.
+    fn order(mode: &str) -> [Variant; 6] {
+        use Variant::*;
+        if is_cyan_mode(mode) {
+            [Rojo, RojoAplanado, RojoClahe, Gris, GrisClahe, GrisNorm]
+        } else {
+            [Gris, Rojo, GrisClahe, RojoClahe, RojoAplanado, GrisNorm]
+        }
+    }
+}
+
+/// Las variantes de grises de una imagen, calculadas la primera vez que se
+/// piden. Casi siempre basta con la primera de la lista: calcular las seis
+/// por adelantado (dos CLAHE y un aplanado de fondo) era la mayor parte del
+/// tiempo de la detección, y se repetía por cada marcador en el afinado.
+struct GrayVariants<'a> {
+    rgb: &'a Rgb,
+    done: [OnceCell<Gray>; 6],
+}
+
+impl<'a> GrayVariants<'a> {
+    fn new(rgb: &'a Rgb) -> Self {
+        GrayVariants {
+            rgb,
+            done: Default::default(),
+        }
+    }
+
+    fn get(&self, v: Variant) -> &Gray {
+        self.done[v as usize].get_or_init(|| match v {
+            Variant::Gris => self.rgb.to_gray(),
+            Variant::Rojo => self.rgb.red_channel(),
+            Variant::GrisClahe => clahe(self.get(Variant::Gris), 3.0, 8),
+            Variant::RojoClahe => clahe(self.get(Variant::Rojo), 3.0, 8),
+            Variant::RojoAplanado => flat_field(self.get(Variant::Rojo)),
+            Variant::GrisNorm => normalize_minmax(self.get(Variant::Gris)),
+        })
+    }
+
+    /// La variante, o su negativo.
+    fn polarized(&self, v: Variant, inverted: bool) -> Cow<'_, Gray> {
+        if inverted {
+            Cow::Owned(self.get(v).invert())
+        } else {
+            Cow::Borrowed(self.get(v))
+        }
     }
 }
 
@@ -146,6 +196,7 @@ pub fn detect_markers_multi(
         inverted: false,
         escalated: false,
     };
+    let grays = GrayVariants::new(rgb);
     for (prof_mode, escalated) in profiles {
         let params = params_for_mode(prof_mode);
         let detect_on = |name: &str, g: &Gray, inverted: bool, best: &mut MultiDetect| -> bool {
@@ -172,19 +223,19 @@ pub fn detect_markers_multi(
         };
 
         let inv_first = polaridad == "invertida_primero";
-        let base = gray_variants_base(rgb, prof_mode);
+        let order = Variant::order(prof_mode);
         let mut completo = false;
-        for (name, g) in &base {
-            let img = if inv_first { g.invert() } else { g.clone() };
-            if detect_on(name, &img, inv_first, &mut best) {
+        for v in order {
+            let img = grays.polarized(v, inv_first);
+            if detect_on(v.name(), &img, inv_first, &mut best) {
                 completo = true;
                 break;
             }
         }
         if !completo && polaridad != "normal" && best.found.len() < solido {
-            for (name, g) in &base {
-                let img = if inv_first { g.clone() } else { g.invert() };
-                if detect_on(name, &img, !inv_first, &mut best) {
+            for v in order {
+                let img = grays.polarized(v, !inv_first);
+                if detect_on(v.name(), &img, !inv_first, &mut best) {
                     break;
                 }
             }
@@ -238,9 +289,9 @@ pub fn detect_oriented(
         let sufijo = if idx > 0 { "_bin" } else { "" };
         for flip in [false, true] {
             let cara = if flip {
-                proxy.flip_horizontal()
+                Cow::Owned(proxy.flip_horizontal())
             } else {
-                proxy.clone()
+                Cow::Borrowed(&proxy)
             };
             let det = detect_markers_multi(&cara, dict, expected, mode, "ambas", true, target);
             if det.found.len() > out.found.len() {
@@ -314,20 +365,7 @@ pub fn refine_corners_fullres(
             continue;
         }
         let crop = img.crop_rgb8(rx1, ry1, rx2, ry2);
-        let mut found: Option<[Pt; 4]> = None;
-        for (_, g) in variants_with_polarity(&crop, mode, polaridad) {
-            let dets = detect_markers(&g, dict, &params);
-            for d in dets {
-                if d.id as u32 == mid {
-                    found = Some(d.corners);
-                    break;
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-        match found {
+        match find_marker(&crop, mid, dict, &params, mode, polaridad) {
             Some(mut c) => {
                 for p in c.iter_mut() {
                     p.0 += rx1 as f64;
@@ -343,33 +381,32 @@ pub fn refine_corners_fullres(
     refined
 }
 
-fn variants_with_polarity(rgb: &Rgb, mode: &str, polaridad: &str) -> Vec<(String, Gray)> {
-    let base = gray_variants_base(rgb, mode);
-    let mut out = Vec::new();
-    match polaridad {
-        "invertida_primero" => {
-            for (n, g) in &base {
-                out.push((format!("{n}_invertido"), g.invert()));
-            }
-            for (n, g) in base {
-                out.push((n, g));
-            }
-        }
-        "normal" => {
-            for (n, g) in base {
-                out.push((n, g));
-            }
-        }
-        _ => {
-            for (n, g) in &base {
-                out.push((n.clone(), g.clone()));
-            }
-            for (n, g) in base {
-                out.push((format!("{n}_invertido"), g.invert()));
+/// Las esquinas del marcador `mid` en un recorte, probando las variantes de
+/// una en una (en la polaridad que toque primero) hasta que aparece.
+fn find_marker(
+    crop: &Rgb,
+    mid: u32,
+    dict: Dict,
+    params: &DetectorParams,
+    mode: &str,
+    polaridad: &str,
+) -> Option<[Pt; 4]> {
+    let polarities: &[bool] = match polaridad {
+        "invertida_primero" => &[true, false],
+        "normal" => &[false],
+        _ => &[false, true],
+    };
+    let grays = GrayVariants::new(crop);
+    for &inverted in polarities {
+        for v in Variant::order(mode) {
+            let g = grays.polarized(v, inverted);
+            let dets = detect_markers(&g, dict, params);
+            if let Some(d) = dets.iter().find(|d| d.id as u32 == mid) {
+                return Some(d.corners);
             }
         }
     }
-    out
+    None
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -629,23 +666,12 @@ pub fn recover_missing_markers(
                 crate::img::Filter::Triangle,
             );
         }
-        for (_, g) in variants_with_polarity(&crop, mode, polaridad) {
-            let dets = detect_markers(&g, dict, &params);
-            let mut got = None;
-            for d in dets {
-                if d.id as u32 == mid {
-                    got = Some(d.corners);
-                    break;
-                }
+        if let Some(mut c) = find_marker(&crop, mid, dict, &params, mode, polaridad) {
+            for p in c.iter_mut() {
+                p.0 = p.0 / k + rx1 as f64;
+                p.1 = p.1 / k + ry1 as f64;
             }
-            if let Some(mut c) = got {
-                for p in c.iter_mut() {
-                    p.0 = p.0 / k + rx1 as f64;
-                    p.1 = p.1 / k + ry1 as f64;
-                }
-                out.insert(mid, c);
-                break;
-            }
+            out.insert(mid, c);
         }
     }
     out

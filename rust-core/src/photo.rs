@@ -13,16 +13,20 @@
 
 use crate::cyanotype::InkStop;
 use crate::geometry::Rng;
-use crate::img::{Rgb, Rgb16};
+use crate::img::{blend_cols, blend_rows, Rgb, Rgb16};
 use crate::imgproc::gaussian_blur_f32;
+use std::borrow::Cow;
 
-/// Píxeles de un fotograma tal como llegan: RGBA de 8 o de 16 bits.
-pub enum FramePixels {
-    Rgba8(Vec<u8>),
-    Rgba16(Vec<u16>),
+/// Píxeles de un fotograma tal como llegan: RGBA de 8 bits, o de 16 en
+/// little-endian (dos bytes por valor, sin alinear). Normalmente prestados
+/// del buffer que manda la web: una hoja lleva sus fotogramas a tamaño
+/// original, y copiarlos duplicaba cientos de megas en el worker.
+pub enum FramePixels<'a> {
+    Rgba8(Cow<'a, [u8]>),
+    Rgba16(Cow<'a, [[u8; 2]]>),
 }
 
-impl FramePixels {
+impl FramePixels<'_> {
     pub fn is_deep(&self) -> bool {
         matches!(self, FramePixels::Rgba16(_))
     }
@@ -44,6 +48,7 @@ impl FramePixels {
             FramePixels::Rgba16(d) => {
                 let mut rgb = Vec::with_capacity(d.len() / 4 * 3);
                 for p in d.as_chunks::<4>().0 {
+                    let p = p.map(u16::from_le_bytes);
                     let a = p[3] as u64;
                     for c in 0..3 {
                         let v = (p[c] as u64 * a + 65535 * (65535 - a)) / 65535;
@@ -96,6 +101,33 @@ fn weights(src_n: usize, dst_n: usize) -> Vec<(usize, Vec<f32>)> {
         .collect()
 }
 
+/// La fila `y` del fotograma en f32, con el alfa ya compuesto sobre `base`.
+/// Sin incrustar por lo mismo que `img::blend_cols`.
+#[inline(never)]
+fn read_row(px: &FramePixels, y: usize, base: [f32; 3], out: &mut [f32]) {
+    let out = out.as_chunks_mut::<3>().0;
+    let at = y * out.len();
+    match px {
+        FramePixels::Rgba8(d) => {
+            for (o, p) in out.iter_mut().zip(&d.as_chunks::<4>().0[at..]) {
+                let a = p[3] as f32 / 255.0;
+                for c in 0..3 {
+                    o[c] = p[c] as f32 * a + base[c] * (1.0 - a);
+                }
+            }
+        }
+        FramePixels::Rgba16(d) => {
+            for (o, p) in out.iter_mut().zip(&d.as_chunks::<4>().0[at..]) {
+                let p = p.map(|v| u16::from_le_bytes(v) as f32);
+                let a = p[3] / 65535.0;
+                for c in 0..3 {
+                    o[c] = p[c] / 257.0 * a + base[c] * (1.0 - a);
+                }
+            }
+        }
+    }
+}
+
 /// El fotograma `sw`×`sh`, con el alfa compuesto sobre `base`, remuestreado
 /// con Lanczos3 a `dw`×`dh`. RGB f32 en escala 0..255 (un 16 bits conserva
 /// sus fracciones). La fuente se lee fila a fila: nunca existe una copia
@@ -114,53 +146,15 @@ pub fn fit_frame(
     let base = [base[0] as f32, base[1] as f32, base[2] as f32];
     let mut row = vec![0.0f32; sw * 3];
     let mut tmp = vec![0.0f32; dw * sh * 3];
-    for y in 0..sh {
-        // la fila en f32, con el alfa ya compuesto
-        match px {
-            FramePixels::Rgba8(d) => {
-                for x in 0..sw {
-                    let p = &d[(y * sw + x) * 4..(y * sw + x) * 4 + 4];
-                    let a = p[3] as f32 / 255.0;
-                    for c in 0..3 {
-                        row[x * 3 + c] = p[c] as f32 * a + base[c] * (1.0 - a);
-                    }
-                }
-            }
-            FramePixels::Rgba16(d) => {
-                for x in 0..sw {
-                    let p = &d[(y * sw + x) * 4..(y * sw + x) * 4 + 4];
-                    let a = p[3] as f32 / 65535.0;
-                    for c in 0..3 {
-                        row[x * 3 + c] = p[c] as f32 / 257.0 * a + base[c] * (1.0 - a);
-                    }
-                }
-            }
-        }
-        for (d, (lo, ws)) in wx.iter().enumerate() {
-            let mut acc = [0.0f32; 3];
-            for (k, &w) in ws.iter().enumerate() {
-                let i = (lo + k) * 3;
-                acc[0] += w * row[i];
-                acc[1] += w * row[i + 1];
-                acc[2] += w * row[i + 2];
-            }
-            tmp[(y * dw + d) * 3..(y * dw + d) * 3 + 3].copy_from_slice(&acc);
-        }
+    for (y, out) in tmp.chunks_mut(dw * 3).enumerate() {
+        read_row(px, y, base, &mut row);
+        blend_cols::<f32, 3>(&row, &wx, out);
     }
     let mut out = vec![0.0f32; dw * dh * 3];
-    for (d, (lo, ws)) in wy.iter().enumerate() {
-        for x in 0..dw {
-            let mut acc = [0.0f32; 3];
-            for (k, &w) in ws.iter().enumerate() {
-                let i = ((lo + k) * dw + x) * 3;
-                acc[0] += w * tmp[i];
-                acc[1] += w * tmp[i + 1];
-                acc[2] += w * tmp[i + 2];
-            }
-            let o = (d * dw + x) * 3;
-            for c in 0..3 {
-                out[o + c] = acc[c].clamp(0.0, 255.0);
-            }
+    for ((lo, ws), row) in wy.iter().zip(out.chunks_mut(dw * 3)) {
+        blend_rows(&tmp, *lo, ws, row);
+        for v in row {
+            *v = v.clamp(0.0, 255.0);
         }
     }
     out
@@ -265,9 +259,13 @@ mod tests {
     //    son de la tinta), o deja de ser reproducible.
     use super::*;
 
+    fn rgba16(px: [u16; 4], n: usize) -> FramePixels<'static> {
+        FramePixels::Rgba16(px.map(u16::to_le_bytes).repeat(n).into())
+    }
+
     #[test]
     fn a_flat_frame_stays_flat_in_both_depths() {
-        let px = FramePixels::Rgba16([40000, 20000, 1000, 65535].repeat(64 * 36));
+        let px = rgba16([40000, 20000, 1000, 65535], 64 * 36);
         let out = fit_frame(&px, 64, 36, [255; 3], 20, 11);
         let o16 = to_rgb16(&out, 20, 11);
         assert!(
@@ -280,8 +278,8 @@ mod tests {
     #[test]
     fn sixteen_bit_detail_survives_until_the_curve() {
         // dos grises que en 8 bits son el mismo nivel (100·257 y 100·257+128)
-        let a = FramePixels::Rgba16([25700, 25700, 25700, 65535].repeat(16));
-        let b = FramePixels::Rgba16([25828, 25828, 25828, 65535].repeat(16));
+        let a = rgba16([25700, 25700, 25700, 65535], 16);
+        let b = rgba16([25828, 25828, 25828, 65535], 16);
         let (fa, fb) = (
             fit_frame(&a, 4, 4, [255; 3], 4, 4),
             fit_frame(&b, 4, 4, [255; 3], 4, 4),
@@ -306,7 +304,7 @@ mod tests {
 
     #[test]
     fn alpha_is_composed_over_the_base_colour() {
-        let px = FramePixels::Rgba8(vec![0, 0, 0, 0, 0, 0, 0, 255]);
+        let px = FramePixels::Rgba8(vec![0, 0, 0, 0, 0, 0, 0, 255].into());
         let out = fit_frame(&px, 2, 1, [200, 100, 50], 2, 1);
         assert_eq!(to_rgb8(&out, 2, 1).data, vec![200, 100, 50, 0, 0, 0]);
     }

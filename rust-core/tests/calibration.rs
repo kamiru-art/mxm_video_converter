@@ -27,7 +27,10 @@
 //! 12. la página entra torcida y algún marcador queda tapado: los pares que
 //!     quedan son diagonales y el giro se cuela en la medida;
 //! 13. los ejes salen intercambiados al girar la página: la impresora escala
-//!     distinto a lo ancho y a lo largo.
+//!     distinto a lo ancho y a lo largo;
+//! 14. uno de los marcadores se lee donde no es (tapado, y con otro igual a
+//!     la vista): la hoja se endereza bien, porque el ajuste lo descarta,
+//!     pero la escala lo cuenta.
 
 use mxm_core::calib::{
     analyze_cyanotype_chart, analyze_printer_test, printer_test_geometry, prior_curve,
@@ -348,11 +351,22 @@ fn cyanotype_chart_rejects_bad_inputs_by_name() {
 
 /// La página de prueba impresa por una impresora que escala `sx`×`sy`, y
 /// escaneada al mismo dpi con la hoja girada `deg` grados sobre el cristal.
-/// Sólo quedan a la vista los marcadores de `keep`.
-fn print_and_scan_test_page(keep: &[u32], sx: f64, sy: f64, deg: f64) -> DynImg {
+/// Sólo quedan a la vista los marcadores de `keep`; `stray` está en la parte
+/// en blanco de la página y no en su sitio.
+fn print_and_scan_test_page(
+    keep: &[u32],
+    stray: Option<u32>,
+    sx: f64,
+    sy: f64,
+    deg: f64,
+) -> DynImg {
     let mut page = render_printer_test(PAPER, DPI);
     for (id, b) in &printer_test_geometry(PAPER, DPI).cal.marker_bboxes {
-        if !keep.contains(id) {
+        if stray == Some(*id) {
+            let m = page.crop(b[0] as usize, b[1] as usize, b[2] as usize, b[3] as usize);
+            page.paste(&m, page.w as i64 / 2, page.h as i64 * 7 / 10);
+        }
+        if !keep.contains(id) || stray == Some(*id) {
             page.fill_rect(b[0] - 5, b[1] - 5, b[2] + 5, b[3] + 5, [255; 3]);
         }
     }
@@ -389,17 +403,18 @@ fn printer_scale_is_the_sheets_however_it_was_scanned() {
         .copied()
         .collect();
     let mut rows = Vec::new();
-    for (keep, deg) in [
-        (all.as_slice(), 0.0),
-        (all.as_slice(), 1.5),
-        (all.as_slice(), 90.0),
-        (all.as_slice(), 181.5),
-        (all.as_slice(), 269.0),
-        (&[0, 1, 3], 1.5),
-        (&[0, 5, 6], 1.5),
-        (&[2, 4, 5], 91.5),
+    for (keep, stray, deg) in [
+        (all.as_slice(), None, 0.0),
+        (all.as_slice(), None, 1.5),
+        (all.as_slice(), None, 90.0),
+        (all.as_slice(), None, 181.5),
+        (all.as_slice(), None, 269.0),
+        (&[0, 1, 3], None, 1.5),
+        (&[0, 5, 6], None, 1.5),
+        (&[2, 4, 5], None, 91.5),
+        (all.as_slice(), Some(3), 1.5),
     ] {
-        let scan = print_and_scan_test_page(keep, sx, sy, deg);
+        let scan = print_and_scan_test_page(keep, stray, sx, sy, deg);
         let v = analyze_printer_test(scan, PAPER, DPI, Some(DPI as f64)).unwrap();
         let got = (
             v["scale_x"].as_f64().unwrap(),
@@ -408,13 +423,14 @@ fn printer_scale_is_the_sheets_however_it_was_scanned() {
         rows.push(json!({
             "scan_rotation_deg": deg,
             "markers": keep.len(),
+            "stray_marker": stray,
             "scale_x": got.0,
             "scale_y": got.1,
         }));
         // 0,2 % son 0,6 mm en los 297 mm de un A4
         assert!(
             (got.0 - sx).abs() < 0.002 && (got.1 - sy).abs() < 0.002,
-            "girada {deg}° con los marcadores {keep:?}: midió {got:?} y era {:?}",
+            "girada {deg}° con los marcadores {keep:?}, fuera de sitio {stray:?}: midió {got:?} y era {:?}",
             (sx, sy)
         );
         assert_eq!(v["notas"], json!([]), "girada {deg}°");
