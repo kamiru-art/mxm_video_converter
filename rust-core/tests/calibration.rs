@@ -19,9 +19,21 @@
 //!     promedio en vez de rechazarse diciendo cuál es;
 //!  9. un parche que no se midió en una copia cuenta como cero;
 //! 10. el orden de los archivos cambia la curva.
+//!
+//! La página de prueba de la impresora mide la escala de impresión, y esa
+//! escala se aplica luego a todas las hojas. Lo que puede fallar ahí:
+//! 11. la página se escanea girada (de lado, boca abajo): el ancho y el alto
+//!     de la hoja ya no van con los ejes del escaneo;
+//! 12. la página entra torcida y algún marcador queda tapado: los pares que
+//!     quedan son diagonales y el giro se cuela en la medida;
+//! 13. los ejes salen intercambiados al girar la página: la impresora escala
+//!     distinto a lo ancho y a lo largo.
 
-use mxm_core::calib::{analyze_cyanotype_chart, prior_curve, render_cyanotype_chart};
-use mxm_core::geometry::{apply_h, invert_h, Rng, H3};
+use mxm_core::calib::{
+    analyze_cyanotype_chart, analyze_printer_test, printer_test_geometry, prior_curve,
+    render_cyanotype_chart, render_printer_test,
+};
+use mxm_core::geometry::{apply_h, invert_h, warp_rgb_fill, Rng, H3};
 use mxm_core::img::{DynImg, Rgb};
 use serde_json::{json, Value};
 
@@ -332,4 +344,87 @@ fn cyanotype_chart_rejects_bad_inputs_by_name() {
             );
         }
     }
+}
+
+/// La página de prueba impresa por una impresora que escala `sx`×`sy`, y
+/// escaneada al mismo dpi con la hoja girada `deg` grados sobre el cristal.
+/// Sólo quedan a la vista los marcadores de `keep`.
+fn print_and_scan_test_page(keep: &[u32], sx: f64, sy: f64, deg: f64) -> DynImg {
+    let mut page = render_printer_test(PAPER, DPI);
+    for (id, b) in &printer_test_geometry(PAPER, DPI).cal.marker_bboxes {
+        if !keep.contains(id) {
+            page.fill_rect(b[0] - 5, b[1] - 5, b[2] + 5, b[3] + 5, [255; 3]);
+        }
+    }
+    let (sin, cos) = deg.to_radians().sin_cos();
+    let (w, h) = (page.w as f64 * sx, page.h as f64 * sy);
+    let xs = [0.0, w * cos, -h * sin, w * cos - h * sin];
+    let ys = [0.0, w * sin, h * cos, w * sin + h * cos];
+    let min = |v: [f64; 4]| v.into_iter().fold(f64::MAX, f64::min);
+    let max = |v: [f64; 4]| v.into_iter().fold(f64::MIN, f64::max);
+    let edge = 30.0; // cristal a la vista alrededor de la hoja
+    let m: H3 = [
+        cos * sx,
+        -sin * sy,
+        edge - min(xs),
+        sin * sx,
+        cos * sy,
+        edge - min(ys),
+        0.0,
+        0.0,
+        1.0,
+    ];
+    let out_w = (max(xs) - min(xs) + 2.0 * edge) as usize;
+    let out_h = (max(ys) - min(ys) + 2.0 * edge) as usize;
+    DynImg::U8(warp_rgb_fill(&page, &m, out_w, out_h, [200, 200, 196]))
+}
+
+#[test]
+fn printer_scale_is_the_sheets_however_it_was_scanned() {
+    let (sx, sy) = (0.98, 0.99);
+    let all: Vec<u32> = printer_test_geometry(PAPER, DPI)
+        .cal
+        .marker_bboxes
+        .keys()
+        .copied()
+        .collect();
+    let mut rows = Vec::new();
+    for (keep, deg) in [
+        (all.as_slice(), 0.0),
+        (all.as_slice(), 1.5),
+        (all.as_slice(), 90.0),
+        (all.as_slice(), 181.5),
+        (all.as_slice(), 269.0),
+        (&[0, 1, 3], 1.5),
+        (&[0, 5, 6], 1.5),
+        (&[2, 4, 5], 91.5),
+    ] {
+        let scan = print_and_scan_test_page(keep, sx, sy, deg);
+        let v = analyze_printer_test(scan, PAPER, DPI, Some(DPI as f64)).unwrap();
+        let got = (
+            v["scale_x"].as_f64().unwrap(),
+            v["scale_y"].as_f64().unwrap(),
+        );
+        rows.push(json!({
+            "scan_rotation_deg": deg,
+            "markers": keep.len(),
+            "scale_x": got.0,
+            "scale_y": got.1,
+        }));
+        // 0,2 % son 0,6 mm en los 297 mm de un A4
+        assert!(
+            (got.0 - sx).abs() < 0.002 && (got.1 - sy).abs() < 0.002,
+            "girada {deg}° con los marcadores {keep:?}: midió {got:?} y era {:?}",
+            (sx, sy)
+        );
+        assert_eq!(v["notas"], json!([]), "girada {deg}°");
+    }
+    write_artifact(
+        "printer-scale.json",
+        &json!({
+            "scenario": "printer test page, A4 at 150 dpi, printed off scale and scanned rotated or with markers covered",
+            "printed_scale": [sx, sy],
+            "measured": rows,
+        }),
+    );
 }
