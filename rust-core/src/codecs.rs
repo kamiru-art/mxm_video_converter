@@ -3,7 +3,8 @@
 //! se hace en Rust, conservando la profundidad de los escaneos.
 
 use crate::img::{DynImg, Rgb, Rgb16};
-use image::{DynamicImage, ImageFormat};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat};
 
 pub const MAX_DECODE_PIXELS: u64 = MAX_CORE_PIXELS;
 
@@ -58,24 +59,52 @@ pub(crate) struct Decoded {
     has_alpha: bool,
 }
 
+/// Cómo hay que girar los píxeles para ver la imagen derecha: la etiqueta de
+/// orientación (EXIF, o la 274 de TIFF) con la que un teléfono guarda una
+/// foto vertical sin mover los píxeles del sensor. El navegador la aplica al
+/// decodificar un JPEG, así que el núcleo también: si no, la vista previa
+/// salía derecha y la hoja o el video, de lado. En WebP Chrome no la aplica
+/// (medido), y de un PNG la interfaz lee el tamaño del IHDR y copia al video
+/// sus bytes tal cual: esos dos se quedan como están. Una etiqueta ilegible
+/// o fuera de 1..=8 se ignora.
+pub(crate) fn orientation(dec: &mut impl ImageDecoder, fmt: ImageFormat) -> Orientation {
+    if !matches!(fmt, ImageFormat::Jpeg | ImageFormat::Tiff) {
+        return Orientation::NoTransforms;
+    }
+    dec.orientation().unwrap_or(Orientation::NoTransforms)
+}
+
+/// ¿Intercambia el ancho y el alto? Entonces girar cuesta otra copia entera.
+pub(crate) fn swaps_sides(o: Orientation) -> bool {
+    matches!(
+        o,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
 pub(crate) fn decode_checked(bytes: &[u8]) -> Result<Decoded, String> {
     let fmt = image::guess_format(bytes).map_err(|e| format!("Unrecognized format: {e}"))?;
     // tope de píxeles contra bombas de descompresión
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
     reader.set_format(fmt);
-    reader.limits({
-        let mut l = image::Limits::default();
-        l.max_image_width = Some(65536);
-        l.max_image_height = Some(65536);
-        // max_alloc cubre el búfer de salida del decodificador (en los que lo
-        // respetan), no lo que gasta el aplanado posterior: eso se comprueba
-        // aparte, en cuanto se conoce la profundidad real.
-        l.max_alloc = Some(MAX_DECODE_BYTES);
-        l
-    });
-    let img = reader
-        .decode()
-        .map_err(|e| format!("Could not decode the image: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(65536);
+    limits.max_image_height = Some(65536);
+    // max_alloc cubre el búfer de salida del decodificador (en los que lo
+    // respetan), no lo que gasta el aplanado posterior: eso se comprueba
+    // aparte, en cuanto se conoce la profundidad real.
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits.clone());
+    // `ImageReader::decode` a mano, para leer la orientación por el camino
+    let failed = |e: image::ImageError| format!("Could not decode the image: {e}");
+    let mut dec = reader.into_decoder().map_err(failed)?;
+    limits.reserve(dec.total_bytes()).map_err(failed)?;
+    dec.set_limits(limits).map_err(failed)?;
+    let turn = orientation(&mut dec, fmt);
+    let mut img = DynamicImage::from_decoder(dec).map_err(failed)?;
     let (w, h) = (img.width() as u64, img.height() as u64);
     if w * h > MAX_DECODE_PIXELS {
         return Err(format!("Image too large ({w}×{h})."));
@@ -92,6 +121,11 @@ pub(crate) fn decode_checked(bytes: &[u8]) -> Result<Decoded, String> {
         has_alpha,
         already_rgb,
     );
+    let peak = if swaps_sides(turn) {
+        peak.max(w * h * color.bytes_per_pixel() as u64 * 2)
+    } else {
+        peak
+    };
     if peak > MAX_DECODE_BYTES {
         return Err(format!(
             "Image too heavy to decode ({w}×{h} at {} bits per channel needs about {} MB, and the \
@@ -101,6 +135,7 @@ pub(crate) fn decode_checked(bytes: &[u8]) -> Result<Decoded, String> {
             MAX_CORE_BYTES / (1024 * 1024)
         ));
     }
+    img.apply_orientation(turn);
     Ok(Decoded {
         img,
         sixteen,

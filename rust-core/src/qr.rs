@@ -9,9 +9,14 @@ use qrcode::{EcLevel, QrCode};
 
 pub const QR_PREFIX: &str = "K2";
 
+/// Un texto como viaja en un campo del QR: sin el separador de campos.
+pub fn qr_field(text: &str) -> String {
+    text.replace('|', "/")
+}
+
 pub fn qr_payload(project: &str, sheet_num: i64, cell_idx: i64, label: &str) -> String {
-    let proj = project.replace('|', "/");
-    let lab = label.replace('|', "/");
+    let proj = qr_field(project);
+    let lab = qr_field(label);
     format!("{QR_PREFIX}|{proj}|{sheet_num}|{cell_idx}|{lab}")
 }
 

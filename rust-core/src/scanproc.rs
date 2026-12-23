@@ -8,7 +8,7 @@ use crate::geometry::{apply_h, find_homography_ransac, Pt, H3};
 use crate::img::{DynImg, Gray, Rgb};
 use crate::imgproc::{clahe, flat_field, normalize_minmax};
 use crate::layoutfile;
-use crate::qr::{decode_qr_rgb, parse_qr_payload};
+use crate::qr::{decode_qr_rgb, parse_qr_payload, qr_field};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -770,10 +770,14 @@ fn identify_sheet<'a>(
                     None => continue,
                 };
                 let proy_qr = payload.proyecto.clone().unwrap_or_default();
-                let proy_layout = layout
-                    .get("proyecto")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                // el QR lleva el nombre sin su separador de campos: se compara
+                // con el del layout escrito igual (ver qr::qr_payload)
+                let proy_layout = qr_field(
+                    layout
+                        .get("proyecto")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                );
                 if !proy_qr.trim().is_empty()
                     && !proy_layout.trim().is_empty()
                     && proy_qr.trim() != proy_layout.trim()
@@ -1034,7 +1038,8 @@ pub fn detect_scan(
         fail!(
             "Only {} of {} markers were detected (minimum: {}). Check that the markers are not covered and that the whole sheet is inside the scan.",
             det.found.len(),
-            expected.len(),
+            // los de UNA hoja: sin QR, `expected` son los de todas
+            res["marcadores_total"],
             opts.min_markers
         );
     }

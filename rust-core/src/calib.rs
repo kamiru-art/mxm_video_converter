@@ -299,6 +299,77 @@ fn patch_mean(warp: &Rgb, bbox: [i64; 4], s: f64, shrink: f64) -> Option<f64> {
     Some(acc / n)
 }
 
+/// Escala de impresión a lo ancho y a lo alto de la HOJA: la transformación
+/// afín página→escaneo ajustada por mínimos cuadrados a las esquinas de los
+/// marcadores. Lo que mide cada eje de la página es el largo de su columna,
+/// esté la hoja derecha, torcida o de lado en el escáner. Restar coordenadas
+/// del escaneo, en cambio, sólo mide la hoja si está derecha: de lado
+/// comparaba el ancho con el alto, y torcida metía el giro en cada par de
+/// marcadores que no estuviera alineado. None si los marcadores no abarcan
+/// 40 mm en los dos ejes.
+fn print_scale(
+    cal: &CalGeometry,
+    refined: &HashMap<u32, [Pt; 4]>,
+    dpi: u32,
+    scan_dpi: f64,
+) -> Option<(f64, f64)> {
+    let mut ids: Vec<&u32> = refined.keys().collect();
+    ids.sort();
+    let mut pairs: Vec<(Pt, Pt)> = Vec::new(); // (página, escaneo), en mm
+    for id in ids {
+        if let Some(b) = cal.marker_bboxes.get(id) {
+            let nominal = bbox_corners([b[0] as f64, b[1] as f64, b[2] as f64, b[3] as f64]);
+            for (n, r) in nominal.iter().zip(&refined[id]) {
+                let (kp, ks) = (25.4 / dpi as f64, 25.4 / scan_dpi);
+                pairs.push(((n.0 * kp, n.1 * kp), (r.0 * ks, r.1 * ks)));
+            }
+        }
+    }
+    // entre centros: las esquinas de dos marcadores contiguos ya abarcan más
+    let centre = |c: &[(Pt, Pt)]| {
+        let (x, y) = c
+            .iter()
+            .fold((0.0, 0.0), |a, p| (a.0 + p.0 .0, a.1 + p.0 .1));
+        (x / 4.0, y / 4.0)
+    };
+    let centres: Vec<Pt> = pairs.chunks(4).map(centre).collect();
+    let span = |v: &dyn Fn(&Pt) -> f64| {
+        let (lo, hi) = centres
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(v(p)), b.max(v(p))));
+        hi - lo
+    };
+    if span(&|p| p.0) <= 40.0 || span(&|p| p.1) <= 40.0 {
+        return None;
+    }
+    let n = pairs.len() as f64;
+    let (mut mp, mut ms) = ((0.0, 0.0), (0.0, 0.0));
+    for (p, s) in &pairs {
+        mp = (mp.0 + p.0 / n, mp.1 + p.1 / n);
+        ms = (ms.0 + s.0 / n, ms.1 + s.1 / n);
+    }
+    // ecuaciones normales con las coordenadas centradas (la traslación sale)
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    let (mut xu, mut yu, mut xv, mut yv) = (0.0, 0.0, 0.0, 0.0);
+    for (p, s) in &pairs {
+        let (x, y, u, v) = (p.0 - mp.0, p.1 - mp.1, s.0 - ms.0, s.1 - ms.1);
+        xx += x * x;
+        xy += x * y;
+        yy += y * y;
+        xu += x * u;
+        yu += y * u;
+        xv += x * v;
+        yv += y * v;
+    }
+    let det = xx * yy - xy * xy;
+    if det <= 1e-9 * xx * yy {
+        return None;
+    }
+    let column_x = ((xu * yy - yu * xy) / det, (xv * yy - yv * xy) / det);
+    let column_y = ((yu * xx - xu * xy) / det, (yv * xx - xv * xy) / det);
+    Some((column_x.0.hypot(column_x.1), column_y.0.hypot(column_y.1)))
+}
+
 /// Analiza el escaneo de la página de prueba y devuelve un perfil de impresora.
 pub fn analyze_printer_test(
     img: DynImg,
@@ -313,47 +384,7 @@ pub fn analyze_printer_test(
     // Escala de impresión (necesita el DPI real del escaneo).
     let (mut scale_x, mut scale_y) = (None, None);
     if let Some(sdpi) = scan_dpi {
-        let mut sx_list = Vec::new();
-        let mut sy_list = Vec::new();
-        let ids: Vec<u32> = refined
-            .keys()
-            .cloned()
-            .filter(|id| g.cal.marker_bboxes.contains_key(id))
-            .collect();
-        let center_nominal = |mid: u32| {
-            let b = g.cal.marker_bboxes[&mid];
-            (
-                (b[0] + b[2]) as f64 / 2.0 / dpi as f64 * 25.4,
-                (b[1] + b[3]) as f64 / 2.0 / dpi as f64 * 25.4,
-            )
-        };
-        let center_scan = |mid: u32| {
-            let c = refined[&mid];
-            let cx = (c[0].0 + c[1].0 + c[2].0 + c[3].0) / 4.0;
-            let cy = (c[0].1 + c[1].1 + c[2].1 + c[3].1) / 4.0;
-            (cx / sdpi * 25.4, cy / sdpi * 25.4)
-        };
-        for i in 0..ids.len() {
-            for j in i + 1..ids.len() {
-                let (nax, nay) = center_nominal(ids[i]);
-                let (nbx, nby) = center_nominal(ids[j]);
-                let (sax, say) = center_scan(ids[i]);
-                let (sbx, sby) = center_scan(ids[j]);
-                if (nbx - nax).abs() > 40.0 {
-                    sx_list.push((sbx - sax).abs() / (nbx - nax).abs());
-                }
-                if (nby - nay).abs() > 40.0 {
-                    sy_list.push((sby - say).abs() / (nby - nay).abs());
-                }
-            }
-        }
-        let med = |mut v: Vec<f64>| {
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            v[v.len() / 2]
-        };
-        if !sx_list.is_empty() && !sy_list.is_empty() {
-            let sx = med(sx_list);
-            let sy = med(sy_list);
+        if let Some((sx, sy)) = print_scale(&g.cal, &refined, dpi, sdpi) {
             if (sx - 1.0).abs() > 0.03 || (sy - 1.0).abs() > 0.03 {
                 notas.push("The printer scales by more than 3 %: the driver probably has \"fit to page\" enabled. Disable it and print at 100 %.".into());
             }
