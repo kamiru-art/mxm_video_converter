@@ -1038,7 +1038,8 @@ pub fn detect_scan(
         fail!(
             "Only {} of {} markers were detected (minimum: {}). Check that the markers are not covered and that the whole sheet is inside the scan.",
             det.found.len(),
-            expected.len(),
+            // los de UNA hoja: sin QR, `expected` son los de todas
+            res["marcadores_total"],
             opts.min_markers
         );
     }
