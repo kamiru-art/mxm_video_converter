@@ -348,6 +348,69 @@ fn sixteen_bit_scan_keeps_depth() {
 }
 
 #[test]
+fn the_qr_tells_sheets_and_projects_apart() {
+    // Con QR, todas las hojas llevan los mismos marcadores: sólo el QR dice
+    // cuál es cada una. Lo que puede fallar:
+    //  1. el nombre del proyecto lleva el separador de campos del QR y deja
+    //     de coincidir con el del layout (ninguna hoja se identifica);
+    //  2. se identifica otra hoja, o los recortes salen con otras etiquetas;
+    //  3. la hoja de otro proyecto con la misma plantilla se da por buena.
+    let sheets = |name: &str| {
+        let s = Settings {
+            project_name: String::new(), // como lo deja la web: manda out_name
+            out_name: name.into(),
+            ..base_settings()
+        };
+        let l = build_layout(&s, (16.0, 9.0)).unwrap();
+        let (mut records, mut images) = (Vec::new(), Vec::new());
+        for sheet in 1..=3i64 {
+            let frames: Vec<_> = [[200u8, 60, 60], [60, 60, 200], [60, 180, 60]]
+                .iter()
+                .map(|base| synth_frame(320, 180, *base).0)
+                .collect();
+            let labels: Vec<String> = (1..=3)
+                .map(|i| format!("toma_{:03}", (sheet - 1) * 3 + i))
+                .collect();
+            let page = render_page(&s, &l, &frames, &labels, sheet, true);
+            let mut record = page.record.unwrap();
+            record["archivo_hoja"] = json!(format!("p{sheet}.png"));
+            records.push(record);
+            images.push(page.image.unwrap());
+        }
+        let layout = build_layout_json(&s, &l, &records, json!([]), json!({}), None);
+        (layout, images)
+    };
+    let scan = |layout: &serde_json::Value, sheet: &Rgb, seed: u64| {
+        process_scan(
+            DynImg::U8(simulate_scan(sheet, 1.2, seed)),
+            "s.png",
+            layout,
+            &ScanOptions::default(),
+            &HashMap::new(),
+        )
+    };
+
+    let (layout, images) = sheets("corto ñandú | corte 2 | final");
+    for sheet in [2usize, 3] {
+        let out = scan(&layout, &images[sheet - 1], sheet as u64);
+        assert_eq!(out.result["hoja_numero"], json!(sheet), "{}", out.result);
+        let via = out.result["via"].as_str().unwrap();
+        assert!(via.starts_with("QR from"), "via = {via}");
+        let mut got: Vec<&str> = out.frames.iter().map(|(l, _)| l.as_str()).collect();
+        got.sort();
+        let want: Vec<String> = (1..=3)
+            .map(|i| format!("toma_{:03}", (sheet - 1) * 3 + i))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    let (_, other) = sheets("corto ñandú | corte 3 | final");
+    let out = scan(&layout, &other[1], 9);
+    assert_eq!(out.result["ok"], json!(false), "{}", out.result);
+    assert!(out.result["hoja_numero"].is_null(), "{}", out.result);
+}
+
+#[test]
 fn manual_sheet_assignment_when_the_qr_is_unreadable() {
     // Caso real: los marcadores se leen bien (la hoja se endereza), pero el
     // QR quedó tapado por la pintura, así que nada identifica la hoja. El
