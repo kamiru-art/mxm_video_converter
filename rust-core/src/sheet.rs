@@ -1253,6 +1253,19 @@ pub fn render_page(
         }
     }
 
+    // La hoja de 16 bits: la de 8 ampliada, con los fotogramas en su
+    // profundidad. Antes del número, que va encima de los fotogramas.
+    let mut image16 = if s.deep {
+        canvas.as_ref().map(Rgb16::from_rgb8)
+    } else {
+        None
+    };
+    if let Some(c16) = image16.as_mut() {
+        for (x, y, p) in &patches16 {
+            c16.paste(p, *x, *y);
+        }
+    }
+
     // Numerador de hoja
     if s.page_num_on {
         if let Some(canvas) = canvas.as_mut() {
@@ -1293,13 +1306,15 @@ pub fn render_page(
                     _ => (pad, pad),
                 }
             };
+            let halo = (l.halo_px / 2).max(4);
+            // las filas que puede tocar, para llevar a la de 16 bits sólo los
+            // píxeles que cambien (con una fuente propia, un acento sale por
+            // encima de la altura medida)
+            let row = |y: i64| y.clamp(0, l.page_h) as usize * canvas.w * 3;
+            let band = row(pos.1 - th - halo)..row(pos.1 + 2 * th + halo);
+            let before = image16.as_ref().map(|_| canvas.data[band.clone()].to_vec());
             if saving {
-                halo_rect(
-                    canvas,
-                    s,
-                    [pos.0, pos.1, pos.0 + tw, pos.1 + th],
-                    (l.halo_px / 2).max(4),
-                );
+                halo_rect(canvas, s, [pos.0, pos.1, pos.0 + tw, pos.1 + th], halo);
             }
             let color = if s.is_cyanotype() {
                 [255, 255, 255]
@@ -1307,20 +1322,17 @@ pub fn render_page(
                 cyan::hex_to_rgb(&s.page_num_color)
             };
             text::draw_text(canvas, &pno, pos.0, pos.1, l.page_px, color);
+            if let (Some(c16), Some(before)) = (image16.as_mut(), before) {
+                let wide = c16.data[band.clone()].iter_mut();
+                for ((w, &now), old) in wide.zip(&canvas.data[band]).zip(before) {
+                    if now != old {
+                        *w = now as u16 * 257;
+                    }
+                }
+            }
         }
     }
 
-    let image16 = if s.deep {
-        canvas.as_ref().map(|c| {
-            let mut c16 = Rgb16::from_rgb8(c);
-            for (x, y, p) in &patches16 {
-                c16.paste(p, *x, *y);
-            }
-            c16
-        })
-    } else {
-        None
-    };
     PageResult {
         image: canvas,
         image16,
