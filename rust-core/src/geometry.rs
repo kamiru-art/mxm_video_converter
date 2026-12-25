@@ -298,7 +298,9 @@ fn warp_generic<T: Copy + Into<f64>>(
     // m: src→dst; muestreamos con la inversa
     let minv = invert_h(m).unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
     let mut out = fill.repeat(out_w * out_h);
-    if out_w > 0 {
+    if out_w > 0 && [1, 3, 6, 7].iter().all(|&i| minv[i] == 0.0) {
+        warp_axes(data, sw, sh, &minv, maxv, &to_t, out_w, &mut out);
+    } else if out_w > 0 {
         for (y, row) in out.chunks_mut(out_w * 3).enumerate() {
             warp_row(data, sw, sh, &minv, y, maxv, &to_t, row);
         }
@@ -357,6 +359,100 @@ fn warp_row<T: Copy + Into<f64>>(
             }
             for c in 0..3 {
                 acc[c] += wy[j] * rowacc[c];
+            }
+        }
+        *o = acc.map(|v| to_t(v.clamp(0.0, maxv)));
+    }
+}
+
+/// Las cuatro muestras de una posición de un eje, recortadas al borde, y sus
+/// pesos. None: cae fuera de la imagen.
+type Taps = Option<([usize; 4], [f64; 4])>;
+
+/// Los `Taps` de cada posición de un eje de salida de `n`; `at` da la
+/// coordenada en el de origen, de `size`.
+fn axis_taps(n: usize, size: usize, at: impl Fn(f64) -> f64) -> Vec<Taps> {
+    (0..n)
+        .map(|i| {
+            let s = at(i as f64);
+            if s < -1.5 || s > size as f64 + 0.5 {
+                return None;
+            }
+            let s0 = s.floor();
+            let from = [-1, 0, 1, 2].map(|d| (s0 as i64 + d).clamp(0, size as i64 - 1) as usize);
+            Some((from, cubic_w(s - s0)))
+        })
+        .collect()
+}
+
+/// `warp_generic` sin giro ni perspectiva (la compensación de escala de la
+/// impresora): los pesos dependen sólo de la columna o sólo de la fila, así
+/// que cada fila de origen se remuestrea una vez y no cuatro. Las cuentas son
+/// las de `warp_row` y en el mismo orden: salen los mismos bytes.
+fn warp_axes<T: Copy + Into<f64>>(
+    data: &[T],
+    sw: usize,
+    sh: usize,
+    minv: &H3,
+    maxv: f64,
+    to_t: &impl Fn(f64) -> T,
+    out_w: usize,
+    out: &mut [T],
+) {
+    let cols = axis_taps(out_w, sw, |x| apply_h(minv, (x, 0.0)).0);
+    let lines = axis_taps(out.len() / (out_w * 3), sh, |y| apply_h(minv, (0.0, y)).1);
+    // las cuatro últimas filas remuestreadas, cada una en el hueco y % 4
+    let mut rows: [Vec<[f64; 3]>; 4] = std::array::from_fn(|_| vec![[0.0; 3]; out_w]);
+    let mut held = [usize::MAX; 4];
+    for (line, o) in lines.iter().zip(out.chunks_mut(out_w * 3)) {
+        let Some((from, wy)) = line else { continue };
+        for &y in from {
+            if held[y % 4] != y {
+                held[y % 4] = y;
+                warp_axes_row(&data[y * sw * 3..][..sw * 3], &cols, &mut rows[y % 4]);
+            }
+        }
+        warp_axes_mix(from.map(|y| &rows[y % 4][..]), wy, &cols, maxv, to_t, o);
+    }
+}
+
+/// Una fila de origen remuestreada en horizontal (sin incrustar, como la
+/// siguiente: ver `img::blend_cols`).
+#[inline(never)]
+fn warp_axes_row<T: Copy + Into<f64>>(row: &[T], cols: &[Taps], out: &mut [[f64; 3]]) {
+    let row = row.as_chunks::<3>().0;
+    for (o, col) in out.iter_mut().zip(cols) {
+        let Some((from, wx)) = col else { continue };
+        let mut acc = [0.0f64; 3];
+        for i in 0..4 {
+            let px = row[from[i]];
+            for c in 0..3 {
+                acc[c] += wx[i] * px[c].into();
+            }
+        }
+        *o = acc;
+    }
+}
+
+/// Una fila de salida de `warp_axes`, de las cuatro remuestreadas que mezcla.
+#[inline(never)]
+fn warp_axes_mix<T: Copy + Into<f64>>(
+    rows: [&[[f64; 3]]; 4],
+    wy: &[f64; 4],
+    cols: &[Taps],
+    maxv: f64,
+    to_t: &impl Fn(f64) -> T,
+    out: &mut [T],
+) {
+    let out = out.as_chunks_mut::<3>().0;
+    for (x, (o, col)) in out.iter_mut().zip(cols).enumerate() {
+        if col.is_none() {
+            continue;
+        }
+        let mut acc = [0.0f64; 3];
+        for j in 0..4 {
+            for c in 0..3 {
+                acc[c] += wy[j] * rows[j][x][c];
             }
         }
         *o = acc.map(|v| to_t(v.clamp(0.0, maxv)));

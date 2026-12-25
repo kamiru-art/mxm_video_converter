@@ -4,7 +4,7 @@
 use crate::aruco_dicts as dicts;
 use crate::geometry::{find_homography_dlt, Pt};
 use crate::img::Gray;
-use crate::imgproc::{adaptive_threshold_inv, approx_poly, find_contours, is_convex, polygon_area};
+use crate::imgproc::{adaptive_threshold_inv, approx_poly, each_contour, is_convex, polygon_area};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -329,22 +329,21 @@ pub fn detect_markers(gray: &Gray, dict: Dict, params: &DetectorParams) -> Vec<D
 
     for &win in params.adaptive_windows {
         let bin = adaptive_threshold_inv(gray, win, params.adaptive_c);
-        let contours = find_contours(&bin);
-        for contour in &contours {
+        each_contour(&bin, |contour| {
             let perim: f32 = contour
                 .windows(2)
                 .map(|p| ((p[1].0 - p[0].0).powi(2) + (p[1].1 - p[0].1).powi(2)).sqrt())
                 .sum();
             if perim < min_perimeter || contour.len() < 8 {
-                continue;
+                return;
             }
             let poly = approx_poly(contour, params.approx_accuracy_rate * perim);
             if poly.len() != 4 || !is_convex(&poly) {
-                continue;
+                return;
             }
             let area = polygon_area(&poly).abs();
             if area < 30.0 {
-                continue;
+                return;
             }
             // lados no degenerados
             let mut min_side = f32::MAX;
@@ -354,7 +353,7 @@ pub fn detect_markers(gray: &Gray, dict: Dict, params: &DetectorParams) -> Vec<D
                 min_side = min_side.min(d);
             }
             if min_side < 5.0 {
-                continue;
+                return;
             }
             // orden horario (área positiva con y hacia abajo = horario)
             let mut quad: Vec<Pt> = poly.iter().map(|&(x, y)| (x as f64, y as f64)).collect();
@@ -364,11 +363,11 @@ pub fn detect_markers(gray: &Gray, dict: Dict, params: &DetectorParams) -> Vec<D
             let mut q = [quad[0], quad[1], quad[2], quad[3]];
             let cells = sample_cells(gray, &q, modules);
             if cells.is_empty() {
-                continue;
+                return;
             }
             if let Some((id, rot)) = identify(&cells, dict, params) {
                 if found.contains_key(&id) {
-                    continue;
+                    return;
                 }
                 // rotar esquinas para que q[0] sea la TL canónica: si los
                 // bits necesitaron `rot` rotaciones horarias para coincidir,
@@ -391,7 +390,7 @@ pub fn detect_markers(gray: &Gray, dict: Dict, params: &DetectorParams) -> Vec<D
                     },
                 );
             }
-        }
+        });
     }
     found.into_values().collect()
 }

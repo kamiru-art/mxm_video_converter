@@ -671,7 +671,9 @@ fn smooth_adaptive(y: &[f64]) -> Vec<f64> {
     out
 }
 
-// PCHIP (Fritsch–Carlson): interpolación cúbica monótona.
+// PCHIP (Fritsch–Carlson): interpolación cúbica monótona. Fuera de [x0, xn]
+// vale lo que en el extremo: seguir el cúbico del primer tramo, que con una
+// curva previa que no empieza en 0 es muy estrecho, disparaba los valores.
 fn pchip(x: &[f64], y: &[f64], xq: &[f64]) -> Vec<f64> {
     let n = x.len();
     if n < 2 {
@@ -693,6 +695,7 @@ fn pchip(x: &[f64], y: &[f64], xq: &[f64]) -> Vec<f64> {
     }
     xq.iter()
         .map(|&q| {
+            let q = q.clamp(x[0], x[n - 1]);
             let mut idx = match x.binary_search_by(|v| v.partial_cmp(&q).unwrap()) {
                 Ok(i) => i,
                 Err(i) => i.saturating_sub(1),

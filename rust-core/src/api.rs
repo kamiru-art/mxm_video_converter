@@ -615,21 +615,18 @@ pub fn scan_detect(
     let mut img = DynImg::U8(rgba_to_rgb(rgba, w, h)?);
     let mut res = base_report(scan_name);
     match detect_scan(&mut img, &layout, &opts, &markers, &mut res) {
-        Some(d) => {
-            let ids: Vec<u32> = d.refined.keys().cloned().collect();
-            Ok(json!({
-                "ok": true,
-                "res": res,
-                "m": d.m.to_vec(),
-                "s": d.s,
-                "flipped": d.flipped,
-                "out_w": d.out_w,
-                "out_h": d.out_h,
-                "refined_ids": ids,
-                "local": d.local,
-            })
-            .to_string())
-        }
+        Some(d) => Ok(json!({
+            "ok": true,
+            "res": res,
+            "m": d.m.to_vec(),
+            "s": d.s,
+            "flipped": d.flipped,
+            "out_w": d.out_w,
+            "out_h": d.out_h,
+            "refined_ids": d.read_ids,
+            "local": d.local,
+        })
+        .to_string()),
         None => Ok(json!({ "ok": false, "res": res }).to_string()),
     }
 }
@@ -778,7 +775,7 @@ pub fn encode_tiff(png_bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
 
 #[wasm_bindgen]
 pub fn printer_test_png(paper: &str, dpi: u32) -> Vec<u8> {
-    codecs::encode_png_rgb(&calib::render_printer_test(paper, dpi))
+    codecs::encode_png_page(&calib::render_printer_test(paper, dpi), dpi)
 }
 
 #[wasm_bindgen]
@@ -818,12 +815,8 @@ pub fn cyan_chart_png(
     prior_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
     let prior = parse_prior(prior_json)?;
-    Ok(codecs::encode_png_rgb(&calib::render_cyanotype_chart(
-        paper,
-        dpi,
-        ink_color,
-        prior.as_deref(),
-    )))
+    let chart = calib::render_cyanotype_chart(paper, dpi, ink_color, prior.as_deref());
+    Ok(codecs::encode_png_page(&chart, dpi))
 }
 
 /// `scans`: un Uint8Array por copia escaneada de la carta; se promedian.

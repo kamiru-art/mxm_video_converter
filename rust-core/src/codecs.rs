@@ -270,6 +270,25 @@ pub fn encode_png_rgb(img: &Rgb) -> Vec<u8> {
     encode_png(&view8(img)).expect("PNG en memoria")
 }
 
+/// `encode_png_rgb` con la resolución de la página (bloque pHYs): para lo que
+/// se imprime «al 100 %». Sin ella no hay tamaño que respetar, y macOS, por
+/// ejemplo, toma 72 ppp: un A4 a 300 ppp mediría 87 × 124 cm.
+pub fn encode_png_page(img: &Rgb, dpi: u32) -> Vec<u8> {
+    let per_metre = (dpi as f64 / 0.0254).round() as u32;
+    let mut body = b"pHYs".to_vec();
+    body.extend(per_metre.to_be_bytes());
+    body.extend(per_metre.to_be_bytes());
+    body.push(1); // la unidad: el metro
+    let mut crc = flate2::Crc::new();
+    crc.update(&body);
+    let len = (body.len() as u32 - 4).to_be_bytes();
+    let chunk = [&len[..], &body, &crc.sum().to_be_bytes()].concat();
+    let mut png = encode_png_rgb(img);
+    // tras la firma (8 bytes) y el IHDR (25), que son siempre lo primero
+    png.splice(33..33, chunk);
+    png
+}
+
 /// Codifica conservando la profundidad (PNG de 16 bits si aplica).
 pub fn encode_png_dyn(img: &DynImg) -> Vec<u8> {
     match img {

@@ -2,13 +2,14 @@
 //! Alinea cada escaneo con los marcadores ArUco (multi-estrategia, espejo y
 //! polaridad automáticos), lo identifica por QR y recorta cada fotograma.
 
-use crate::aruco::{detect_markers, params_for_mode, DetectorParams, Dict};
+use crate::aruco::{detect_markers, params_for_mode, Detection, DetectorParams, Dict};
 use crate::bleedfill::{self, FillCtx, FillMode, SourceBounds};
 use crate::geometry::{apply_h, find_homography_ransac, Pt, H3};
 use crate::img::{DynImg, Gray, Rgb};
 use crate::imgproc::{clahe, flat_field, normalize_minmax};
 use crate::layoutfile;
 use crate::qr::{decode_qr_rgb, parse_qr_payload, qr_field};
+use crate::sheet::{marker_id_scheme, sheet_marker_ids};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -366,14 +367,14 @@ pub fn refine_corners_fullres(
         }
         let crop = img.crop_rgb8(rx1, ry1, rx2, ry2);
         match find_marker(&crop, mid, dict, &params, mode, polaridad) {
-            Some(mut c) => {
+            Ok(mut c) => {
                 for p in c.iter_mut() {
                     p.0 += rx1 as f64;
                     p.1 += ry1 as f64;
                 }
                 refined.insert(mid, c);
             }
-            None => {
+            Err(_) => {
                 refined.insert(mid, *corners);
             }
         }
@@ -382,7 +383,8 @@ pub fn refine_corners_fullres(
 }
 
 /// Las esquinas del marcador `mid` en un recorte, probando las variantes de
-/// una en una (en la polaridad que toque primero) hasta que aparece.
+/// una en una (en la polaridad que toque primero) hasta que aparece. Si no
+/// aparece, los demás marcadores que se leyeron.
 fn find_marker(
     crop: &Rgb,
     mid: u32,
@@ -390,23 +392,25 @@ fn find_marker(
     params: &DetectorParams,
     mode: &str,
     polaridad: &str,
-) -> Option<[Pt; 4]> {
+) -> Result<[Pt; 4], Vec<Detection>> {
     let polarities: &[bool] = match polaridad {
         "invertida_primero" => &[true, false],
         "normal" => &[false],
         _ => &[false, true],
     };
     let grays = GrayVariants::new(crop);
+    let mut others = Vec::new();
     for &inverted in polarities {
         for v in Variant::order(mode) {
             let g = grays.polarized(v, inverted);
             let dets = detect_markers(&g, dict, params);
             if let Some(d) = dets.iter().find(|d| d.id as u32 == mid) {
-                return Some(d.corners);
+                return Ok(d.corners);
             }
+            others.extend(dets);
         }
     }
-    None
+    Err(others)
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -594,7 +598,10 @@ fn make_local_shift(
     Some(LocalShift { pts, errs, eps2 })
 }
 
-/// Recuperación guiada de marcadores perdidos.
+/// Recuperación guiada de marcadores perdidos. Devuelve los que aparecen y,
+/// en las hojas sin QR, los IDs AJENOS que se leen donde debía estar uno de
+/// los que faltan: dicen que el escaneo es de otra hoja (`is_foreign_sheet`).
+/// `pool` es cuántos IDs hay por posición (`marker_id_scheme`), None con QR.
 pub fn recover_missing_markers(
     img: &DynImg,
     refined: &HashMap<u32, [Pt; 4]>,
@@ -604,8 +611,9 @@ pub fn recover_missing_markers(
     mode: &str,
     thresh: f64,
     polaridad: &str,
-) -> HashMap<u32, [Pt; 4]> {
-    let mut out = HashMap::new();
+    pool: Option<u32>,
+) -> (HashMap<u32, [Pt; 4]>, HashSet<u32>) {
+    let mut out = (HashMap::new(), HashSet::new());
     let all_ids: Vec<u32> = layout_bboxes
         .as_object()
         .map(|o| o.keys().filter_map(|k| k.parse().ok()).collect())
@@ -666,12 +674,30 @@ pub fn recover_missing_markers(
                 crate::img::Filter::Triangle,
             );
         }
-        if let Some(mut c) = find_marker(&crop, mid, dict, &params, mode, polaridad) {
-            for p in c.iter_mut() {
-                p.0 = p.0 / k + rx1 as f64;
-                p.1 = p.1 / k + ry1 as f64;
+        let to_scan = |p: Pt| (p.0 / k + rx1 as f64, p.1 / k + ry1 as f64);
+        match (
+            find_marker(&crop, mid, dict, &params, mode, polaridad),
+            pool,
+        ) {
+            (Ok(c), _) => {
+                out.0.insert(mid, c.map(to_scan));
             }
-            out.insert(mid, c);
+            // sólo cuenta uno de los que otra hoja lleva en esta posición, y
+            // leído en su sitio y al derecho: un marcador propio a medio tapar
+            // puede parecerse a cualquiera
+            (Err(others), Some(pool)) => out.1.extend(
+                others
+                    .iter()
+                    .filter(|d| {
+                        d.id as u32 / pool == mid / pool
+                            && d.corners.iter().zip(&proj).all(|(&c, p)| {
+                                let c = to_scan(c);
+                                (c.0 - p.0).hypot(c.1 - p.1) < side / 4.0
+                            })
+                    })
+                    .map(|d| d.id as u32),
+            ),
+            (Err(_), None) => {}
         }
     }
     out
@@ -918,6 +944,22 @@ pub fn vote_sheet(
     Some((num, score))
 }
 
+/// ¿Es de una hoja que no está en el layout? Cada hoja comparte la mitad de
+/// sus IDs con otras (llevan un dígito del número, ver `marker_id_scheme`), así
+/// que una de otra tanda gana la votación con esa mitad. Lo es si alguna hoja
+/// posible explica más marcadores de los leídos que todas las del layout.
+fn is_foreign_sheet(
+    ids_por_hoja: &HashMap<i64, Vec<u32>>,
+    dict: Dict,
+    detected: &HashSet<u32>,
+) -> bool {
+    let score = |ids: &[u32]| ids.iter().filter(|id| detected.contains(id)).count();
+    let best = ids_por_hoja.values().map(|v| score(v)).max().unwrap_or(0);
+    let count = ids_por_hoja.values().map(Vec::len).max().unwrap_or(0) as u32;
+    (1..=marker_id_scheme(dict, count).1)
+        .any(|n| score(&sheet_marker_ids(dict, count, n as i64)) > best)
+}
+
 /// Identifica la hoja por los IDs de marcador detectados (hojas sin QR).
 fn identify_by_markers<'a>(
     layout: &'a Value,
@@ -954,6 +996,9 @@ pub struct DetectData {
     pub out_w: usize,
     pub out_h: usize,
     pub refined: HashMap<u32, [Pt; 4]>,
+    /// Los IDs de `refined` y los ajenos leídos en su sitio: con todos ellos
+    /// se identifica la hoja (`FinishInput::refined_ids`).
+    pub read_ids: HashSet<u32>,
     pub local: Option<LocalShift>,
 }
 
@@ -1095,7 +1140,11 @@ pub fn detect_scan(
     let thresh = (0.001 * diag).max(8.0);
 
     // 3b. Recuperación guiada.
-    let extra = recover_missing_markers(
+    let pool = markers
+        .ids_por_hoja
+        .as_ref()
+        .map(|_| marker_id_scheme(dict, per_sheet as u32).0);
+    let (extra, foreign) = recover_missing_markers(
         img,
         &refined,
         layout_bboxes,
@@ -1104,6 +1153,7 @@ pub fn detect_scan(
         &det_mode,
         thresh,
         polaridad,
+        pool,
     );
     if !extra.is_empty() {
         let mut ids: Vec<u32> = extra.keys().cloned().collect();
@@ -1227,6 +1277,7 @@ pub fn detect_scan(
         flipped: det.flipped,
         out_w,
         out_h,
+        read_ids: refined.keys().copied().chain(foreign).collect(),
         refined,
         local,
     })
@@ -1354,15 +1405,20 @@ pub fn finish_scan_with(
             }
         }
     }
+    let mut foreign = false;
     if hoja.is_none() {
         if let Some(iph) = &markers.ids_por_hoja {
-            hoja = identify_by_markers(layout, iph, &fin.refined_ids);
+            foreign = is_foreign_sheet(iph, markers.dict, &fin.refined_ids);
+            if !foreign {
+                hoja = identify_by_markers(layout, iph, &fin.refined_ids);
+            }
         }
     }
     if hoja.is_none() {
         hoja = identify_sheet(&warp, layout, s, local.as_ref());
     }
-    if hoja.is_none() {
+    // una hoja que se sabe ajena no se identifica por eliminación
+    if hoja.is_none() && !foreign {
         if let Some(hojas) = layout.get("hojas").and_then(|v| v.as_array()) {
             if hojas.len() == 1 {
                 let numero = hojas[0].get("numero").and_then(|v| v.as_i64());
@@ -1597,7 +1653,7 @@ pub fn process_scan_with(
     drop(img);
     let fin = FinishInput {
         s: det.s,
-        refined_ids: det.refined.keys().cloned().collect(),
+        refined_ids: det.read_ids,
         local: det.local,
         source: crate::geometry::invert_h(&det.m).map(|minv| SourceBounds {
             minv,

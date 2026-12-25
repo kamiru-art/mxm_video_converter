@@ -2,7 +2,7 @@
 //! Es el equivalente del test_pipeline.py de la app original, en Rust puro.
 
 use mxm_core::cyanotype;
-use mxm_core::geometry::{apply_h, invert_h, Rng, H3};
+use mxm_core::geometry::{apply_h, invert_h, warp_rgb_fill, Rng, H3};
 use mxm_core::img::{DynImg, Rgb};
 use mxm_core::photo::FramePixels;
 use mxm_core::scanproc::{self, process_scan, ScanOptions};
@@ -193,15 +193,15 @@ fn scan_mirrored_is_auto_corrected() {
 #[test]
 fn markers_identify_sheet_without_qr() {
     // Modo sin QR: la identidad de cada hoja viaja en los IDs de los
-    // marcadores ArUco. Un layout de 2 hojas debe identificar la hoja 2.
+    // marcadores ArUco. Un layout de 2 hojas debe identificar la hoja 2, no
+    // dar por suya una de otra tanda, y seguir reconociendo la 2 aunque la
+    // pintura tape la mayoría de sus marcadores.
     let mut s = base_settings();
     s.qr_on = false;
     s.marker_dict = "DICT_5X5_100".into();
     let l = build_layout(&s, (16.0, 9.0)).unwrap();
 
-    let mut records = Vec::new();
-    let mut page2_img = None;
-    for sheet_num in 1..=2i64 {
+    let print = |sheet_num: i64| {
         let mut frames = Vec::new();
         for base in [[200u8, 60, 60], [60, 60, 200]] {
             let (f, _) = synth_frame(320, 180, base);
@@ -210,7 +210,12 @@ fn markers_identify_sheet_without_qr() {
         let labels: Vec<String> = (1..=2)
             .map(|i| format!("demo_{:03}", (sheet_num - 1) * 2 + i))
             .collect();
-        let page = render_page(&s, &l, &frames, &labels, sheet_num, true);
+        render_page(&s, &l, &frames, &labels, sheet_num, true)
+    };
+    let mut records = Vec::new();
+    let mut page2_img = None;
+    for sheet_num in 1..=2i64 {
+        let page = print(sheet_num);
         let mut record = page.record.unwrap();
         record["archivo_hoja"] = json!(format!("demo_p{sheet_num}.png"));
         records.push(record);
@@ -226,7 +231,8 @@ fn markers_identify_sheet_without_qr() {
     );
     assert_ne!(iph["1"], iph["2"], "cada hoja debe tener IDs distintos");
 
-    let scan = simulate_scan(&page2_img.unwrap(), 1.3, 21);
+    let mut page2_img = page2_img.unwrap();
+    let scan = simulate_scan(&page2_img, 1.3, 21);
     let out = process_scan(
         DynImg::U8(scan),
         "s2.png",
@@ -252,6 +258,41 @@ fn markers_identify_sheet_without_qr() {
     let mut labs: Vec<&str> = out.frames.iter().map(|(l2, _)| l2.as_str()).collect();
     labs.sort();
     assert_eq!(labs, vec!["demo_003", "demo_004"]);
+
+    // La hoja 14 lleva en la mitad de sus marcadores los mismos IDs que la 2
+    // (cada uno codifica un dígito del número).
+    let out = process_scan(
+        DynImg::U8(simulate_scan(&print(14).image.unwrap(), 1.3, 22)),
+        "s14.png",
+        &layout,
+        &ScanOptions::default(),
+        &HashMap::new(),
+    );
+    assert_eq!(out.result["ok"], json!(false), "{}", out.result);
+    assert!(out.result["hoja_numero"].is_null(), "{}", out.result);
+    assert_eq!(out.unidentified.len(), 2, "{}", out.result);
+
+    // La 2 con cinco marcadores a medio tapar: los tres enteros son del mismo
+    // dígito, y de los otros se lee como mucho uno.
+    let side = l.marker_patch;
+    for (&pos, &(x, y)) in l.marker_positions.as_ref().unwrap() {
+        if pos % 2 == 1 || pos == 0 {
+            page2_img.fill_rect(x, y, x + side, y + side / 2, [200, 90, 40]);
+        }
+    }
+    let out = process_scan(
+        DynImg::U8(simulate_scan(&page2_img, 1.3, 23)),
+        "s2-pintada.png",
+        &layout,
+        &ScanOptions::default(),
+        &HashMap::new(),
+    );
+    assert!(
+        out.result["marcadores"].as_u64() <= Some(4),
+        "{}",
+        out.result
+    );
+    assert_eq!(out.result["hoja_numero"], json!(2), "{}", out.result);
 }
 
 #[test]
@@ -344,6 +385,65 @@ fn sixteen_bit_scan_keeps_depth() {
     match &out.frames[0].1 {
         DynImg::U16(_) => {}
         _ => panic!("el recorte debería seguir siendo de 16 bits"),
+    }
+}
+
+#[test]
+fn compensated_sheet_comes_back_through_the_printer() {
+    // La compensación de impresora entera: hoja de 16 bits preescalada, una
+    // impresora que la encoge distinto en cada eje, escaneo torcido y recortes
+    // con el layout ya corregido.
+    let mut s = base_settings();
+    s.cols = 4;
+    s.rows = 5;
+    s.deep = true;
+    (s.print_scale_x, s.print_scale_y) = (0.98, 0.99);
+    let l = build_layout(&s, (16.0, 9.0)).unwrap();
+    let colors: Vec<[u8; 3]> = (0..20u8)
+        .map(|i| [40 + 9 * i, 210 - 8 * i, 60 + 40 * (i % 5)])
+        .collect();
+    let frames: Vec<FrameInput> = colors.iter().map(|&c| synth_frame(480, 270, c).0).collect();
+    let labels: Vec<String> = (1..=20).map(|i| format!("demo_{i:03}")).collect();
+    let page = render_page(&s, &l, &frames, &labels, 1, true);
+    let mut record = page.record.unwrap();
+    sheet::scale_record_bboxes(&s, &l, &mut record);
+    record["archivo_hoja"] = json!("demo_p1.png");
+    let layout = build_layout_json(&s, &l, &[record], json!([]), json!({}), None);
+
+    let file = sheet::finish_page16(&s, page.image16.unwrap());
+    let file = DynImg::U16(file).into_rgb8();
+    let (w, h) = (file.w, file.h);
+    let (kx, ky) = (s.print_scale_x, s.print_scale_y);
+    let (dx, dy) = (w as f64 / 2.0 * (1.0 - kx), h as f64 / 2.0 * (1.0 - ky));
+    let shrink: H3 = [kx, 0.0, dx, 0.0, ky, dy, 0.0, 0.0, 1.0];
+    let printed = warp_rgb_fill(&file, &shrink, w, h, [255; 3]);
+
+    let out = process_scan(
+        DynImg::U8(simulate_scan(&printed, 1.4, 41)),
+        "comp.png",
+        &layout,
+        &ScanOptions::default(),
+        &HashMap::new(),
+    );
+    assert_eq!(out.result["ok"], json!(true), "{}", out.result);
+    assert_eq!(out.frames.len(), 20, "{}", out.result);
+    // un vídeo se monta con ellos: todos del mismo tamaño
+    let mut sizes: Vec<(usize, usize)> = out.frames.iter().map(|(_, f)| f.size()).collect();
+    sizes.sort();
+    sizes.dedup();
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+    // y cada uno con lo suyo, sin arrastrar papel ni al vecino
+    for (label, crop) in &out.frames {
+        let color = colors[label[5..8].parse::<usize>().unwrap() - 1];
+        let mean = mean_rgb(&crop.to_rgb8());
+        for ch in 0..3 {
+            let expect = 0.8 * color[ch] as f64 + 0.2 * 255.0;
+            assert!(
+                (mean[ch] - expect).abs() < 8.0,
+                "{label} canal {ch}: {} vs {expect}",
+                mean[ch]
+            );
+        }
     }
 }
 

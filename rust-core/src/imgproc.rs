@@ -321,21 +321,29 @@ pub fn adaptive_threshold_inv(src: &Gray, win: usize, c: f32) -> Gray {
 // Contornos (seguimiento de bordes sobre binaria) y aproximación poligonal
 // ────────────────────────────────────────────────────────────────
 
-/// Contornos EXTERNOS de las regiones blancas de una imagen binaria.
-/// Seguimiento de borde estilo Moore, con mapa de visitados.
-pub fn find_contours(bin: &Gray) -> Vec<Vec<(f32, f32)>> {
+/// Contornos EXTERNOS de las regiones blancas de una imagen binaria, en orden
+/// de barrido. Seguimiento de borde estilo Moore, con mapa de visitados: cada
+/// uno se entrega a `emit` en cuanto se cierra, y su búfer se reutiliza.
+///
+/// Los de más de 4·(w+h) puntos se descartan: el borde de un marcador que cabe
+/// en la imagen no pasa de la mitad. El del grano de una cianotipia manchada,
+/// que une media hoja en una región, sí, y se volvía a recorrer desde cada
+/// píxel que le quedaba sin visitar. Pero el paso siguiente depende sólo del
+/// estado (píxel y vecino del que se viene), y el píxel de inicio no lo había
+/// pisado nadie: quien entra en un estado de un recorrido ya descartado
+/// seguirá su mismo camino sin cerrarse por el medio, y salta a su final.
+pub fn each_contour(bin: &Gray, mut emit: impl FnMut(&[(f32, f32)])) {
     let (w, h) = (bin.w, bin.h);
-    let at = |x: i64, y: i64| -> bool {
+    let limit = 4 * (w + h);
+    let at = |x: i32, y: i32| -> bool {
         x >= 0
             && y >= 0
-            && x < w as i64
-            && y < h as i64
+            && x < w as i32
+            && y < h as i32
             && bin.data[y as usize * w + x as usize] > 0
     };
-    let mut visited = vec![false; w * h];
-    let mut contours = Vec::new();
     // vecinos en orden horario empezando por la izquierda
-    const NB: [(i64, i64); 8] = [
+    const NB: [(i32, i32); 8] = [
         (-1, 0),
         (-1, -1),
         (0, -1),
@@ -345,54 +353,80 @@ pub fn find_contours(bin: &Gray) -> Vec<Vec<(f32, f32)>> {
         (0, 1),
         (-1, 1),
     ];
-    for y in 0..h as i64 {
-        for x in 0..w as i64 {
-            let idx = y as usize * w + x as usize;
-            if !at(x, y) || visited[idx] {
+    // de un estado (x, y, vecino desde el que llegamos) al siguiente; None en
+    // un píxel aislado
+    let step = |(x, y, back): (i32, i32, u32)| {
+        (1..=8).map(|k| (back + k) % 8).find_map(|dir| {
+            let (dx, dy) = NB[dir as usize];
+            // se viene de la dirección opuesta al movimiento
+            at(x + dx, y + dy).then_some((x + dx, y + dy, (dir + 4) % 8))
+        })
+    };
+    let mut visited = vec![false; w * h];
+    let mut contour: Vec<(f32, f32)> = Vec::new();
+    // El recorrido en curso, sin lo saltado: (píxel, paso << 3 | vecino).
+    let mut path: Vec<(u32, u32)> = Vec::new();
+    // Los descartados: el estado en que se cortó cada uno y sus pasos. Y por
+    // píxel, el último que pasó (su número desde 1) con el paso y el vecino.
+    let mut cut: Vec<((i32, i32, u32), usize)> = Vec::new();
+    let mut passed: Vec<(u32, u32)> = Vec::new();
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            // un contorno empieza en un borde (a la izquierda hay fondo) que
+            // ninguno ha pisado
+            if !at(x, y) || visited[y as usize * w + x as usize] || at(x - 1, y) {
                 continue;
             }
-            // borde: el píxel a la izquierda es fondo
-            if at(x - 1, y) {
-                // interior de una fila ya recorrida: marcar y seguir
-                continue;
-            }
-            // seguimiento de Moore desde (x, y)
-            let start = (x, y);
-            let mut contour = Vec::new();
-            let mut cur = start;
-            let mut backtrack = 0usize; // índice del vecino desde el que llegamos
-            loop {
-                visited[cur.1 as usize * w + cur.0 as usize] = true;
-                contour.push((cur.0 as f32, cur.1 as f32));
-                let mut found = false;
-                for k in 0..8 {
-                    let dir = (backtrack + 1 + k) % 8;
-                    let nx = cur.0 + NB[dir].0;
-                    let ny = cur.1 + NB[dir].1;
-                    if at(nx, ny) {
-                        // nuevo backtrack: dirección opuesta al movimiento
-                        backtrack = (dir + 4) % 8;
-                        cur = (nx, ny);
-                        found = true;
-                        break;
+            contour.clear();
+            path.clear();
+            let mut cur = (x, y, 0);
+            let mut len = 0usize;
+            let closed = loop {
+                let i = cur.1 as usize * w + cur.0 as usize;
+                let (id, mark) = passed.get(i).copied().unwrap_or((0, 0));
+                if id > 0 && mark & 7 == cur.2 {
+                    let (end, total) = cut[id as usize - 1];
+                    len += total - (mark >> 3) as usize;
+                    cur = end;
+                } else {
+                    visited[i] = true;
+                    contour.push((cur.0 as f32, cur.1 as f32));
+                    path.push((i as u32, (len as u32) << 3 | cur.2));
+                    len += 1;
+                    match step(cur) {
+                        Some(next) => cur = next,
+                        None => break true,
                     }
                 }
-                if !found {
-                    break; // píxel aislado
+                if (cur.0, cur.1) == (x, y) && len > 2 && len <= limit + 1 {
+                    break true;
                 }
-                if cur == start && contour.len() > 2 {
-                    break;
+                if len > limit {
+                    break false;
                 }
-                if contour.len() > 4 * (w + h) {
-                    break; // cinturón de seguridad
+            };
+            if !closed {
+                cut.push((cur, len));
+                passed.resize(w * h, (0, 0));
+                for &(i, mark) in &path {
+                    passed[i as usize] = (cut.len() as u32, mark);
+                }
+                continue;
+            }
+            if contour.len() < len {
+                // saltó un tramo y aun así se cerró: ahora sí, todos sus puntos
+                contour.clear();
+                let mut cur = Some((x, y, 0));
+                while let Some(c) = cur.filter(|_| contour.len() < len) {
+                    contour.push((c.0 as f32, c.1 as f32));
+                    cur = step(c);
                 }
             }
-            if contour.len() >= 4 {
-                contours.push(contour);
+            if len >= 4 {
+                emit(&contour);
             }
         }
     }
-    contours
 }
 
 /// Aproximación de Douglas-Peucker sobre un contorno CERRADO.
@@ -538,7 +572,8 @@ mod tests {
                 g.data[y * 40 + x] = 255;
             }
         }
-        let cs = find_contours(&g);
+        let mut cs: Vec<Vec<(f32, f32)>> = Vec::new();
+        each_contour(&g, |c| cs.push(c.to_vec()));
         assert_eq!(cs.len(), 1);
         let poly = approx_poly(&cs[0], 2.0);
         assert!(poly.len() >= 4 && poly.len() <= 6, "poly={:?}", poly);
