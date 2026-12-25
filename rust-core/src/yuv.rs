@@ -180,40 +180,90 @@ pub fn to_rgb16(f: &Frame) -> Result<Rgb16, String> {
         let (cr_r, cb_b) = (2.0 * (1.0 - kr), 2.0 * (1.0 - kb));
         let (cb_g, cr_g) = (-cb_b * kb / kg, -cr_r * kr / kg);
 
-        let (py, pu, pv) = (f.planes[0], f.planes[1], f.planes[2]);
-        let sample = |p: &Plane, x: usize, y: usize| -> f32 {
-            rd(f.data, p.offset + y * p.stride + x * 2).min(code_max) as f32
+        let conv = RowConverter {
+            sx,
+            code_max,
+            y_off,
+            y_scale,
+            c_off,
+            c_scale,
+            cr_r,
+            cb_g,
+            cr_g,
+            cb_b,
         };
-        // croma bilineal: co-situada en horizontal (MPEG-2, H.264, HEVC, VP9 y
-        // AV1 por defecto) y centrada entre dos filas en vertical (4:2:0)
-        let chroma = |p: &Plane, x: usize, y: usize| -> f32 {
-            let fx = x as f32 / sx as f32;
+        let row = |plane: usize, y: usize, n: usize| {
+            let p = &f.planes[plane];
+            f.data[p.offset + y * p.stride..][..n * 2]
+                .as_chunks::<2>()
+                .0
+        };
+        for (y, out) in out.chunks_mut(w * 3).enumerate() {
+            // la croma va centrada entre dos filas en vertical (4:2:0)
             let fy = if sy == 2 {
                 ((y as f32 + 0.5) / 2.0 - 0.5).max(0.0)
             } else {
                 y as f32
             };
-            let (x0, y0) = (fx as usize, fy as usize);
-            let (x1, y1) = ((x0 + 1).min(cw - 1), (y0 + 1).min(ch - 1));
-            let (ax, ay) = (fx - x0 as f32, fy - y0 as f32);
-            let top = sample(p, x0, y0) * (1.0 - ax) + sample(p, x1, y0) * ax;
-            let bot = sample(p, x0, y1) * (1.0 - ax) + sample(p, x1, y1) * ax;
-            top * (1.0 - ay) + bot * ay
-        };
-        let q = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16 };
-        for y in 0..h {
-            for x in 0..w {
-                let yy = (sample(&py, x, y) - y_off) * y_scale;
-                let cb = (chroma(&pu, x, y) - c_off) * c_scale;
-                let cr = (chroma(&pv, x, y) - c_off) * c_scale;
-                let i = (y * w + x) * 3;
-                out[i] = q(yy + cr_r * cr);
-                out[i + 1] = q(yy + cb_g * cb + cr_g * cr);
-                out[i + 2] = q(yy + cb_b * cb);
-            }
+            let y0 = fy as usize;
+            let y1 = (y0 + 1).min(ch - 1);
+            conv.convert(
+                row(0, y, w),
+                [1, 2].map(|c| [row(c, y0, cw), row(c, y1, cw)]),
+                fy - y0 as f32,
+                out,
+            );
         }
     }
     rotate(Rgb16 { w, h, data: out }, f.rotation)
+}
+
+/// Lo que es igual en todo el fotograma al pasar una fila de YUV a RGB.
+struct RowConverter {
+    /// Submuestreo horizontal de la croma.
+    sx: usize,
+    code_max: u16,
+    y_off: f32,
+    y_scale: f32,
+    c_off: f32,
+    c_scale: f32,
+    cr_r: f32,
+    cb_g: f32,
+    cr_g: f32,
+    cb_b: f32,
+}
+
+impl RowConverter {
+    /// Una fila: su luma, y de cada croma (Cb, Cr) las dos filas que la rodean,
+    /// a `ay` de la primera. En horizontal la croma es co-situada (MPEG-2,
+    /// H.264, HEVC, VP9 y AV1 por defecto). Sin incrustar: ver
+    /// `img::blend_cols`.
+    #[inline(never)]
+    fn convert(&self, luma: &[[u8; 2]], chroma: [[&[[u8; 2]]; 2]; 2], ay: f32, out: &mut [u16]) {
+        let sample = |code: [u8; 2]| u16::from_le_bytes(code).min(self.code_max) as f32;
+        let q = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16 };
+        let cw = luma.len().div_ceil(self.sx);
+        let chroma = chroma.map(|rows| rows.map(|r| &r[..cw]));
+        let pixels = out.as_chunks_mut::<3>().0.chunks_mut(self.sx);
+        for (x0, (o, l)) in pixels.zip(luma.chunks(self.sx)).enumerate() {
+            let x1 = (x0 + 1).min(cw - 1);
+            // las cuatro muestras de cada croma valen para los `sx` píxeles
+            let near = chroma.map(|rows| rows.map(|r| [sample(r[x0]), sample(r[x1])]));
+            for (i, (o, &l)) in o.iter_mut().zip(l).enumerate() {
+                let ax = i as f32 / self.sx as f32;
+                let yy = (sample(l) - self.y_off) * self.y_scale;
+                let [cb, cr] = near.map(|rows| {
+                    let [top, bot] = rows.map(|[a, b]| a * (1.0 - ax) + b * ax);
+                    (top * (1.0 - ay) + bot * ay - self.c_off) * self.c_scale
+                });
+                *o = [
+                    q(yy + self.cr_r * cr),
+                    q(yy + self.cb_g * cb + self.cr_g * cr),
+                    q(yy + self.cb_b * cb),
+                ];
+            }
+        }
+    }
 }
 
 /// Gira en el sentido de las agujas del reloj (lo que dicen los metadatos).
