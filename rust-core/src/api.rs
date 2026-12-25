@@ -775,7 +775,7 @@ pub fn encode_tiff(png_bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
 
 #[wasm_bindgen]
 pub fn printer_test_png(paper: &str, dpi: u32) -> Vec<u8> {
-    codecs::encode_png_rgb(&calib::render_printer_test(paper, dpi))
+    codecs::encode_png_page(&calib::render_printer_test(paper, dpi), dpi)
 }
 
 #[wasm_bindgen]
@@ -815,12 +815,8 @@ pub fn cyan_chart_png(
     prior_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
     let prior = parse_prior(prior_json)?;
-    Ok(codecs::encode_png_rgb(&calib::render_cyanotype_chart(
-        paper,
-        dpi,
-        ink_color,
-        prior.as_deref(),
-    )))
+    let chart = calib::render_cyanotype_chart(paper, dpi, ink_color, prior.as_deref());
+    Ok(codecs::encode_png_page(&chart, dpi))
 }
 
 /// `scans`: un Uint8Array por copia escaneada de la carta; se promedian.
