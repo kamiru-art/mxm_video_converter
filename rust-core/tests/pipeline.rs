@@ -2,7 +2,7 @@
 //! Es el equivalente del test_pipeline.py de la app original, en Rust puro.
 
 use mxm_core::cyanotype;
-use mxm_core::geometry::{apply_h, invert_h, Rng, H3};
+use mxm_core::geometry::{apply_h, invert_h, warp_rgb_fill, Rng, H3};
 use mxm_core::img::{DynImg, Rgb};
 use mxm_core::photo::FramePixels;
 use mxm_core::scanproc::{self, process_scan, ScanOptions};
@@ -385,6 +385,65 @@ fn sixteen_bit_scan_keeps_depth() {
     match &out.frames[0].1 {
         DynImg::U16(_) => {}
         _ => panic!("el recorte debería seguir siendo de 16 bits"),
+    }
+}
+
+#[test]
+fn compensated_sheet_comes_back_through_the_printer() {
+    // La compensación de impresora entera: hoja de 16 bits preescalada, una
+    // impresora que la encoge distinto en cada eje, escaneo torcido y recortes
+    // con el layout ya corregido.
+    let mut s = base_settings();
+    s.cols = 4;
+    s.rows = 5;
+    s.deep = true;
+    (s.print_scale_x, s.print_scale_y) = (0.98, 0.99);
+    let l = build_layout(&s, (16.0, 9.0)).unwrap();
+    let colors: Vec<[u8; 3]> = (0..20u8)
+        .map(|i| [40 + 9 * i, 210 - 8 * i, 60 + 40 * (i % 5)])
+        .collect();
+    let frames: Vec<FrameInput> = colors.iter().map(|&c| synth_frame(480, 270, c).0).collect();
+    let labels: Vec<String> = (1..=20).map(|i| format!("demo_{i:03}")).collect();
+    let page = render_page(&s, &l, &frames, &labels, 1, true);
+    let mut record = page.record.unwrap();
+    sheet::scale_record_bboxes(&s, &l, &mut record);
+    record["archivo_hoja"] = json!("demo_p1.png");
+    let layout = build_layout_json(&s, &l, &[record], json!([]), json!({}), None);
+
+    let file = sheet::finish_page16(&s, page.image16.unwrap());
+    let file = DynImg::U16(file).into_rgb8();
+    let (w, h) = (file.w, file.h);
+    let (kx, ky) = (s.print_scale_x, s.print_scale_y);
+    let (dx, dy) = (w as f64 / 2.0 * (1.0 - kx), h as f64 / 2.0 * (1.0 - ky));
+    let shrink: H3 = [kx, 0.0, dx, 0.0, ky, dy, 0.0, 0.0, 1.0];
+    let printed = warp_rgb_fill(&file, &shrink, w, h, [255; 3]);
+
+    let out = process_scan(
+        DynImg::U8(simulate_scan(&printed, 1.4, 41)),
+        "comp.png",
+        &layout,
+        &ScanOptions::default(),
+        &HashMap::new(),
+    );
+    assert_eq!(out.result["ok"], json!(true), "{}", out.result);
+    assert_eq!(out.frames.len(), 20, "{}", out.result);
+    // un vídeo se monta con ellos: todos del mismo tamaño
+    let mut sizes: Vec<(usize, usize)> = out.frames.iter().map(|(_, f)| f.size()).collect();
+    sizes.sort();
+    sizes.dedup();
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+    // y cada uno con lo suyo, sin arrastrar papel ni al vecino
+    for (label, crop) in &out.frames {
+        let color = colors[label[5..8].parse::<usize>().unwrap() - 1];
+        let mean = mean_rgb(&crop.to_rgb8());
+        for ch in 0..3 {
+            let expect = 0.8 * color[ch] as f64 + 0.2 * 255.0;
+            assert!(
+                (mean[ch] - expect).abs() < 8.0,
+                "{label} canal {ch}: {} vs {expect}",
+                mean[ch]
+            );
+        }
     }
 }
 

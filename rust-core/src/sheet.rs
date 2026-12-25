@@ -1516,8 +1516,14 @@ pub fn scale_record_bboxes(s: &Settings, l: &Layout, record: &mut Value) {
                 if let Some(bb) = v["bbox"].as_array() {
                     let b: Vec<i64> = bb.iter().map(|x| x.as_i64().unwrap_or(0)).collect();
                     if b.len() == 4 {
-                        v["bbox"] =
-                            json!(scale_bbox([b[0], b[1], b[2], b[3]], s, l.page_w, l.page_h));
+                        let mut sb = scale_bbox([b[0], b[1], b[2], b[3]], s, l.page_w, l.page_h);
+                        // el tamaño se redondea aparte de la esquina: por
+                        // bordes, celdas iguales quedaban con 1 px de más o de
+                        // menos según dónde cayeran, y sus recortes también
+                        // (ver scanproc::crop_rect)
+                        sb[2] = sb[0] + ((b[2] - b[0]) as f64 / s.print_scale_x).round() as i64;
+                        sb[3] = sb[1] + ((b[3] - b[1]) as f64 / s.print_scale_y).round() as i64;
+                        v["bbox"] = json!(sb);
                     }
                 }
             }
